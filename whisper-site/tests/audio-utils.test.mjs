@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateFile, validateDuration, mixToMono, downloadName, resolveModel, MAX_BYTES, MAX_SECONDS } from '../dist/audio-utils.mjs';
+import { validateFile, validateDuration, mixToMono, downloadName, resolveModel, fileKey, combineTranscripts, MAX_FILES, MAX_BYTES, MAX_SECONDS } from '../dist/audio-utils.mjs';
 test('reject empty, oversized, and unsupported files before decoding', () => {
   assert.ok(validateFile({ name:'empty.wav',size:0 }));
   assert.ok(validateFile({ name:'large.wav',size:MAX_BYTES + 1 }));
@@ -37,4 +37,17 @@ test('lang model maps languages to dedicated repos with pinned revisions', () =>
   assert.deepEqual(resolveModel('lang','german',true),{ id:'flackzz/whisper-large-v3-turbo-german-ONNX',revision:'33cc57e9f096f55e198a41db98844d1d341a58de',device:'webgpu',dtype,englishOnly:false });
   for (const l of ['english','french','spanish','auto','__proto__','toString']) assert.deepEqual(resolveModel('lang',l,true),{ id:'onnx-community/whisper-large-v3-turbo',revision:'main',device:'webgpu',dtype,englishOnly:false });
   for (const l of ['japanese','english']) assert.throws(() => resolveModel('lang',l,false),/WebGPU/);
+});
+test('file keys distinguish name, size, and modified time', () => {
+  const a = { name:'a.mp3',size:10,lastModified:1 };
+  assert.equal(fileKey(a),fileKey({ ...a }));
+  assert.notEqual(fileKey(a),fileKey({ ...a,size:11 }));
+  assert.notEqual(fileKey(a),fileKey({ ...a,lastModified:2 }));
+  assert.notEqual(fileKey(a),fileKey({ ...a,name:'b.mp3' }));
+  assert.equal(MAX_FILES,20);
+});
+test('combine transcripts with filename headings and skip empty ones', () => {
+  assert.equal(combineTranscripts([{ name:'a.mp3',text:' one \n' },{ name:'empty.mp3',text:'  ' },{ name:'録音.wav',text:'二つ目' }]),'■ a.mp3\n\none\n\n■ 録音.wav\n\n二つ目\n');
+  assert.equal(combineTranscripts([]),'');
+  assert.equal(combineTranscripts([{ name:'a',text:'' }]),'');
 });

@@ -1,80 +1,163 @@
-import { validateFile, validateDuration, mixToMono, formatDuration, downloadName } from './audio-utils.mjs';
+import { validateFile, validateDuration, mixToMono, formatDuration, downloadName, fileKey, combineTranscripts, MAX_FILES, NEEDS_WEBGPU } from './audio-utils.mjs';
 const $ = id => document.getElementById(id);
-let file = null, worker = null, objectUrl = null, busy = false, job = 0, selection = 0;
+let items = [], selected = null, worker = null, objectUrl = null, busy = false, job = 0, autoFollow = true, pending = null, nextId = 1;
 const downloads = new Map();
 const languages = new Set(['auto','japanese','english','chinese','korean','french','german','spanish']);
 const models = new Set(['base','small','turbo','lang']);
+const EMPTY_TITLE = 'ここに、あなたの言葉が並びます。';
+const EMPTY_TEXT = '音声ファイルを選んで（複数可）、文字起こしを始めましょう。\n結果はそのまま編集して、コピー・保存できます。';
+const STATUS = { waiting: '待機', running: '処理中', done: '完了', error: 'エラー', cancelled: '中止' };
+const isProcessable = item => !item.blocked && ['waiting', 'error', 'cancelled'].includes(item.status);
+const hasText = item => item.status === 'done' && !!item.text.trim();
 function notify(message, error = false) {
   $('notice').hidden = false;
   $('notice').classList.toggle('error', error);
   $('notice').textContent = `${error ? '⚠ ' : '✓ '}${message}`;
   $('notice').setAttribute('role', error ? 'alert' : 'status');
 }
-function setBusy(value) {
-  busy = value;
-  $('start').disabled = value || !file;
-  $('start').querySelector('span').textContent = value ? '文字起こし中…' : '文字起こしを開始';
-  for (const id of ['dropzone','remove-file','language','model','file-input']) $(id).disabled = value;
-  $('cancel').hidden = !value;
-  $('processing').hidden = !value;
-  $('result-status').textContent = value ? '処理中' : $('transcript').value ? '完了' : '待機中';
-  $('result-status').classList.toggle('done', !value && !!$('transcript').value);
-}
 function count() {
   const text = $('transcript').value;
   $('character-count').textContent = `${Array.from(text).length.toLocaleString('ja-JP')} 文字`;
   $('copy').disabled = !text.trim();
   $('download').disabled = !text.trim();
+  $('download-all').disabled = items.filter(hasText).length < 2;
 }
-function clearResult() {
-  $('transcript').value = '';
-  $('transcript').hidden = true;
-  $('empty-result').hidden = false;
-  $('result-filename').textContent = 'TRANSCRIPT';
-  $('result-status').textContent = '待機中';
-  $('result-status').classList.remove('done');
+function renderList() {
+  const active = document.activeElement;
+  const focusId = $('file-list').contains(active) ? active.dataset.id : null;
+  const focusRole = active?.dataset?.role;
+  $('file-list').replaceChildren(...items.map(item => {
+    const li = document.createElement('li');
+    li.className = 'file-item' + (item === selected ? ' selected' : '');
+    const pick = document.createElement('button');
+    pick.type = 'button'; pick.className = 'file-select'; pick.dataset.id = item.id; pick.dataset.role = 'select';
+    pick.setAttribute('aria-pressed', String(item === selected));
+    const name = document.createElement('strong'); name.textContent = item.file.name; name.title = item.file.name;
+    const meta = document.createElement('span'); meta.className = 'file-meta';
+    const info = document.createElement('span');
+    info.textContent = `${(item.file.size / 1024 / 1024).toFixed(1)} MB` + (item.duration ? ` · ${formatDuration(item.duration)}` : '');
+    const badge = document.createElement('span'); badge.className = `badge ${item.status}`; badge.textContent = STATUS[item.status];
+    meta.append(info, badge); pick.append(name, meta);
+    if (item.error) { const err = document.createElement('span'); err.className = 'file-error'; err.textContent = item.error; pick.append(err); }
+    pick.onclick = () => selectItem(item, true);
+    const remove = document.createElement('button');
+    remove.type = 'button'; remove.className = 'icon-button'; remove.textContent = '×'; remove.dataset.id = item.id; remove.dataset.role = 'remove';
+    remove.setAttribute('aria-label', `${item.file.name} をリストから取り除く`);
+    remove.disabled = item.status === 'running';
+    remove.onclick = () => removeItem(item);
+    li.append(pick, remove);
+    return li;
+  }));
+  if (!focusId) return;
+  const target = $('file-list').querySelector(`[data-id="${focusId}"][data-role="${focusRole}"]`);
+  // A disabled remove button cannot hold focus, so fall back to the row itself.
+  (target && !target.disabled ? target : $('file-list').querySelector(`[data-id="${focusId}"][data-role="select"]`))?.focus();
+}
+function renderResult() {
+  const item = selected;
+  const show = !!item && item.status === 'done';
+  const text = show ? item.text : '';
+  if ($('transcript').value !== text) $('transcript').value = text;
+  $('transcript').hidden = !show; $('empty-result').hidden = show;
+  $('result-filename').textContent = item ? item.file.name : 'TRANSCRIPT';
+  $('result-status').textContent = item ? STATUS[item.status] : busy ? '処理中' : '待機中';
+  $('result-status').classList.toggle('done', show);
+  // Failed or stopped files explain why in place of the empty-state copy.
+  const failed = item?.status === 'error', stopped = item?.status === 'cancelled';
+  $('empty-result').classList.toggle('error', failed);
+  $('empty-title').textContent = failed ? 'このファイルは文字起こしできませんでした。' : stopped ? '文字起こしを中止しました。' : EMPTY_TITLE;
+  $('empty-text').textContent = failed ? item.error + (item.blocked ? '' : '\n「文字起こしを開始」で再試行できます。') : stopped ? '「文字起こしを開始」で、このファイルから再開できます。' : EMPTY_TEXT;
   count();
+}
+function render() {
+  const has = items.length > 0;
+  $('file-panel').hidden = !has;
+  $('dropzone').classList.toggle('compact', has);
+  $('dropzone-title').textContent = has ? 'ファイルを追加（複数選択可）' : '音声ファイルをドロップ（複数選択可）';
+  $('dropzone-sub').textContent = has ? 'ドロップまたはクリック' : 'またはクリックしてファイルを選択';
+  $('file-count').textContent = `${items.length} / ${MAX_FILES} ファイル`;
+  $('player').hidden = !selected;
+  const todo = items.filter(isProcessable).length;
+  $('start').disabled = busy || !todo;
+  $('start').querySelector('span').textContent = busy ? '文字起こし中…' : '文字起こしを開始';
+  for (const id of ['dropzone','clear-files','language','model','file-input']) $(id).disabled = busy;
+  $('cancel').hidden = !busy;
+  $('processing').hidden = !busy;
+  renderList(); renderResult();
 }
 function releaseAudio() {
   $('player').pause(); $('player').removeAttribute('src'); $('player').load();
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   objectUrl = null;
 }
-async function selectFile(candidate) {
-  if (busy || !candidate) return;
-  const validation = validateFile(candidate);
-  if (validation) return notify(validation, true);
-  const current = ++selection;
-  releaseAudio(); clearResult();
-  file = candidate;
-  objectUrl = URL.createObjectURL(candidate);
-  $('player').src = objectUrl;
-  $('file-name').textContent = candidate.name;
-  $('file-meta').textContent = `${(candidate.size / 1024 / 1024).toFixed(1)} MB`;
-  $('dropzone').hidden = true; $('file-card').hidden = false;
-  $('notice').hidden = true; $('start').disabled = false;
-  $('player').onloadedmetadata = () => {
-    if (selection !== current) return;
-    const duration = $('player').duration;
-    if (Number.isFinite(duration)) {
-      $('file-meta').textContent += ` · ${formatDuration(duration)}`;
-      const error = validateDuration(duration);
-      if (error) { $('start').disabled = true; notify(error, true); }
+function selectItem(item, byUser = false) {
+  if (byUser) autoFollow = false;
+  if (item === selected) return render();
+  selected = item;
+  releaseAudio();
+  if (item) { objectUrl = URL.createObjectURL(item.file); $('player').src = objectUrl; }
+  render();
+}
+function removeItem(item) {
+  if (item.status === 'running') return;
+  const index = items.indexOf(item);
+  if (index < 0) return;
+  items.splice(index, 1);
+  if (selected === item) { selected = null; releaseAudio(); }
+  render();
+  // Move focus to the row that took this one's place, or back to the drop zone.
+  const next = items[Math.min(index, items.length - 1)];
+  (next ? $('file-list').querySelector(`[data-id="${next.id}"][data-role="select"]`) : $('dropzone'))?.focus();
+}
+function loadDuration(item) {
+  // Metadata only; the temporary object URL is revoked as soon as it is read.
+  const probe = new Audio(); const url = URL.createObjectURL(item.file);
+  const finish = duration => {
+    probe.onloadedmetadata = probe.onerror = null; probe.removeAttribute('src'); URL.revokeObjectURL(url);
+    if (!Number.isFinite(duration)) return;
+    item.duration = duration;
+    const error = validateDuration(duration);
+    if (error) {
+      item.blocked = true; item.error = error;
+      if (item.status !== 'running' && item.status !== 'done') item.status = 'error';
     }
+    render();
   };
+  probe.preload = 'metadata';
+  probe.onloadedmetadata = () => finish(probe.duration);
+  probe.onerror = () => finish(NaN);
+  probe.src = url;
+}
+function addFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (busy || !files.length) return;
+  const keys = new Set(items.map(i => i.key));
+  const rejected = []; let overflow = 0; const added = [];
+  for (const file of files) {
+    const key = fileKey(file);
+    if (keys.has(key)) continue;
+    const problem = validateFile(file);
+    if (problem) { rejected.push(`${file.name}: ${problem}`); continue; }
+    if (items.length >= MAX_FILES) { overflow++; continue; }
+    keys.add(key);
+    const item = { id: String(nextId++), file, key, status: 'waiting', text: '', error: '', duration: 0, blocked: false };
+    items.push(item); added.push(item);
+  }
+  if (added.length && !selected) selectItem(added[0]); else render();
+  added.forEach(loadDuration);
+  const messages = [];
+  if (rejected.length) messages.push(rejected.length === 1 ? rejected[0] : `${rejected[0]} ほか${rejected.length - 1}件のファイルを追加できませんでした。`);
+  if (overflow) messages.push(`1回に扱えるのは${MAX_FILES}ファイルまでです。超えた${overflow}件は追加しませんでした。`);
+  if (messages.length) notify(messages.join(' '), true); else $('notice').hidden = true;
 }
 $('dropzone').onclick = () => $('file-input').click();
-$('file-input').onchange = event => { selectFile(event.target.files[0]); event.target.value = ''; };
+$('file-input').onchange = event => { addFiles(event.target.files); event.target.value = ''; };
 for (const event of ['dragenter','dragover']) $('dropzone').addEventListener(event, e => { e.preventDefault(); if (!busy) $('dropzone').classList.add('dragover'); });
 for (const event of ['dragleave','drop']) $('dropzone').addEventListener(event, e => { e.preventDefault(); $('dropzone').classList.remove('dragover'); });
-$('dropzone').addEventListener('drop', e => {
-  if (e.dataTransfer.files.length > 1) return notify('一度に選べる音声は1ファイルです。', true);
-  selectFile(e.dataTransfer.files[0]);
-});
-$('remove-file').onclick = () => {
+$('dropzone').addEventListener('drop', e => addFiles(e.dataTransfer.files));
+$('clear-files').onclick = () => {
   if (busy) return;
-  ++selection; file = null; releaseAudio(); clearResult();
-  $('file-card').hidden = true; $('dropzone').hidden = false; $('start').disabled = true;
+  items = []; selected = null; releaseAudio(); render();
   $('notice').hidden = true; $('dropzone').focus();
 };
 async function decodeAudio(selectedFile) {
@@ -93,81 +176,119 @@ async function decodeAudio(selectedFile) {
     return (await offline.startRendering()).getChannelData(0);
   } finally { await context.close(); }
 }
-async function startTranscription() {
-  if (busy || !file || $('start').disabled) throw new Error('音声ファイルを選択してから開始してください。');
-  const selectedFile = file, currentJob = ++job;
-  $('notice').hidden = true; downloads.clear();
-  setBusy(true); $('progress').removeAttribute('value');
-  $('process-label').textContent = '音声を読み込んでいます…';
-  $('process-detail').textContent = '音声を端末内で処理する準備をしています。';
-  try {
-    const audio = await decodeAudio(selectedFile);
-    if (currentJob !== job) return { status: 'cancelled' };
-    $('player').pause();
-    if (!models.has($('model').value) || !languages.has($('language').value)) throw new Error('認識モデルまたは言語の設定が正しくありません。ページを再読み込みしてください。');
+function transcribeOne(audio, currentJob, settings, onStage) {
+  return new Promise((resolve, reject) => {
     if (!worker) worker = new Worker('./whisper-worker.js', { type: 'module' });
-    worker.onmessage = ({ data }) => {
+    const current = worker;
+    let loaded = false;
+    const settle = fn => value => { if (pending?.resolve === done) pending = null; fn(value); };
+    const done = settle(resolve), fail = settle(reject);
+    pending = { resolve: done };
+    current.onmessage = ({ data }) => {
       if (currentJob !== job) return;
-      if (data.type === 'loading') {
-        $('process-label').textContent = '認識モデルを準備しています…';
-        $('process-detail').textContent = '初回のダウンロードには数分かかる場合があります。モデルはブラウザーにキャッシュされます。' + (data.device ? `（${data.device === 'webgpu' ? 'WebGPU' : 'WASM'}で実行）` : '');
-      } else if (data.type === 'download') {
-        downloads.set(data.file, { loaded: data.loaded || 0, total: data.total || 0 });
-        const values = [...downloads.values()];
-        const loaded = values.reduce((n, p) => n + p.loaded, 0);
-        const total = values.reduce((n, p) => n + p.total, 0);
-        // New model files may appear; this tracks bytes, not overall inference progress.
-        $('process-detail').textContent = `モデルをダウンロード中 · ${(loaded / 1024 / 1024).toFixed(1)} MB${total ? ' / ' + (total / 1024 / 1024).toFixed(1) + ' MB（取得中のファイル）' : ''}`;
-      } else if (data.type === 'transcribing') {
-        $('process-label').textContent = '音声を文字にしています…';
-        $('process-detail').textContent = '処理時間は音声の長さと端末の性能によって変わります。このページを開いたままお待ちください。';
-      } else if (data.type === 'complete') {
-        $('transcript').value = typeof data.text === 'string' ? data.text.trim() : '';
-        $('transcript').hidden = false; $('empty-result').hidden = true;
-        $('result-filename').textContent = selectedFile.name;
-        count(); setBusy(false);
-        notify($('transcript').value ? '文字起こしが完了しました。結果を編集・コピー・保存できます。' : '音声から言葉を認識できませんでした。話し声のある、より明瞭な録音でお試しください。', !$('transcript').value);
-      } else if (data.type === 'error') { worker.terminate(); worker = null; setBusy(false); notify(data.message, true); }
+      if (data.type === 'complete') done({ text: typeof data.text === 'string' ? data.text.trim() : '' });
+      else if (data.type === 'error') { current.terminate(); if (worker === current) worker = null; fail(Object.assign(new Error(data.message), { loadFailed: !loaded })); }
+      else { if (data.type === 'transcribing') loaded = true; onStage(data); }
     };
-    worker.onerror = (event) => {
+    current.onerror = event => {
       if (currentJob !== job) return;
       console.error('[mozi] Worker unavailable', { message: event.message });
-      worker?.terminate(); worker = null; setBusy(false);
-      notify('文字起こしを開始できませんでした。接続とブラウザーの設定を確認し、最新版のChromeまたはEdgeでお試しください。', true);
+      current.terminate(); if (worker === current) worker = null;
+      fail(Object.assign(new Error('文字起こしを開始できませんでした。接続とブラウザーの設定を確認し、最新版のChromeまたはEdgeでお試しください。'), { loadFailed: true }));
     };
-    worker.postMessage({ type: 'transcribe', audio, language: $('language').value, model: $('model').value }, [audio.buffer]);
-    return { status: 'started' };
-  } catch (error) {
-    if (currentJob !== job) return { status: 'cancelled' };
-    console.error('[mozi] Audio preparation failed', { name: error.name, message: error.message });
-    setBusy(false); notify(error.message || '処理を開始できませんでした。もう一度お試しください。', true);
-    return { status: 'error' };
-  }
+    current.postMessage({ type: 'transcribe', audio, language: settings.language, model: settings.model }, [audio.buffer]);
+  });
 }
-$('start').onclick = () => startTranscription().catch(error => notify(error.message, true));
-$('cancel').onclick = () => { ++job; worker?.terminate(); worker = null; setBusy(false); notify('文字起こしをキャンセルしました。'); };
-$('transcript').oninput = count;
+async function startTranscription() {
+  const targets = items.filter(isProcessable);
+  if (busy || !targets.length) throw new Error('文字起こしできる音声ファイルがありません。');
+  const settings = { language: $('language').value, model: $('model').value };
+  if (!models.has(settings.model) || !languages.has(settings.language)) throw new Error('認識モデルまたは言語の設定が正しくありません。ページを再読み込みしてください。');
+  const currentJob = ++job, total = targets.length;
+  let succeeded = 0, failed = 0, processed = 0;
+  autoFollow = true; busy = true; downloads.clear();
+  $('notice').hidden = true;
+  $('progress').max = total; $('progress').value = 0;
+  for (const item of targets) { item.status = 'waiting'; item.error = ''; }
+  render();
+  for (const [index, item] of targets.entries()) {
+    if (currentJob !== job) return { status: 'cancelled' };
+    if (!items.includes(item)) { processed++; $('progress').value = processed; continue; }
+    const label = `${index + 1} / ${total} 件目: ${item.file.name}`;
+    item.status = 'running'; item.error = '';
+    $('process-label').textContent = label;
+    $('process-detail').textContent = '音声を端末内で処理する準備をしています。';
+    render();
+    try {
+      const audio = await decodeAudio(item.file);
+      if (currentJob !== job) return { status: 'cancelled' };
+      const { text } = await transcribeOne(audio, currentJob, settings, data => {
+        if (data.type === 'loading') {
+          $('process-detail').textContent = '認識モデルを準備しています。初回のダウンロードには数分かかる場合があります。' + (data.device ? `（${data.device === 'webgpu' ? 'WebGPU' : 'WASM'}で実行）` : '');
+        } else if (data.type === 'download') {
+          downloads.set(data.file, { loaded: data.loaded || 0, total: data.total || 0 });
+          const values = [...downloads.values()];
+          const loaded = values.reduce((n, p) => n + p.loaded, 0);
+          const sum = values.reduce((n, p) => n + p.total, 0);
+          // New model files may appear; this tracks bytes, not overall inference progress.
+          $('process-detail').textContent = `モデルをダウンロード中 · ${(loaded / 1024 / 1024).toFixed(1)} MB${sum ? ' / ' + (sum / 1024 / 1024).toFixed(1) + ' MB（取得中のファイル）' : ''}`;
+        } else if (data.type === 'transcribing') {
+          $('process-detail').textContent = '音声を文字にしています。処理時間は音声の長さと端末の性能によって変わります。このページを開いたままお待ちください。';
+        }
+      });
+      if (currentJob !== job) return { status: 'cancelled' };
+      if (text) { item.status = 'done'; item.text = text; succeeded++; if (autoFollow) selectItem(item); }
+      else { item.status = 'error'; item.error = '言葉を認識できませんでした。話し声のある、より明瞭な録音でお試しください。'; failed++; }
+    } catch (error) {
+      if (currentJob !== job) return { status: 'cancelled' };
+      console.error('[mozi] Transcription failed', { name: error.name });
+      item.status = 'error'; item.error = error.message || '処理できませんでした。もう一度お試しください。'; failed++;
+      // Without a loaded model every remaining file would fail the same way, so stop the batch here.
+      if (error.message === NEEDS_WEBGPU || error.loadFailed) {
+        busy = false; render();
+        notify(`${error.message}${succeeded ? `（${succeeded}件は完了済み）` : ''}`, true);
+        return { status: 'error' };
+      }
+    }
+    processed++; $('progress').value = processed;
+    render();
+  }
+  busy = false; render();
+  notify(`${succeeded}件完了${failed ? `、${failed}件エラー` : ''}。${succeeded ? '結果を編集・コピー・保存できます。' : ''}`, failed > 0);
+  return { status: 'finished' };
+}
+$('start').onclick = () => startTranscription().catch(error => { busy = false; render(); notify(error.message, true); });
+$('cancel').onclick = () => {
+  ++job; pending?.resolve({ cancelled: true }); pending = null;
+  worker?.terminate(); worker = null;
+  for (const item of items) if (item.status === 'running') item.status = 'cancelled';
+  busy = false; render(); notify('文字起こしをキャンセルしました。完了した結果は残っています。');
+};
+$('transcript').oninput = () => { autoFollow = false; if (selected?.status === 'done') selected.text = $('transcript').value; count(); };
 $('copy').onclick = async () => {
   try { await navigator.clipboard.writeText($('transcript').value); notify('文字起こし結果をコピーしました。'); }
   catch { $('transcript').focus(); $('transcript').select(); notify('自動コピーを利用できません。選択した文章を Ctrl+C（Macは⌘C）でコピーしてください。', true); }
 };
-$('download').onclick = () => {
+function saveText(text, name) {
   try {
-    const url = URL.createObjectURL(new Blob(['\ufeff' + $('transcript').value], { type: 'text/plain;charset=utf-8' }));
-    const link = document.createElement('a'); link.href = url; link.download = downloadName(file?.name || 'transcript.wav');
+    const url = URL.createObjectURL(new Blob(['\ufeff' + text], { type: 'text/plain;charset=utf-8' }));
+    const link = document.createElement('a'); link.href = url; link.download = name;
     document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     notify('テキストファイルの保存を開始しました。');
   } catch (error) { console.error('[mozi] Export failed', { name: error.name }); notify('保存を開始できませんでした。コピー機能をお試しください。', true); }
-};
-window.addEventListener('beforeunload', e => { if (busy || $('transcript').value) { e.preventDefault(); e.returnValue = ''; } });
+}
+$('download').onclick = () => saveText($('transcript').value, downloadName(selected?.file.name || 'transcript.wav'));
+$('download-all').onclick = () => saveText(combineTranscripts(items.filter(hasText).map(i => ({ name: i.file.name, text: i.text }))), 'transcripts.txt');
+window.addEventListener('beforeunload', e => { if (busy || items.some(i => i.text)) { e.preventDefault(); e.returnValue = ''; } });
 // Optional WebMCP shares the visible UI state. File access stays with the user.
 if (document.modelContext?.registerTool) {
   const lifecycle = new AbortController();
-  const tool = { name: 'read_transcription', description: 'Read the current editable transcription and processing state.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true, untrustedContentHint: true }, execute: input => {
+  const tool = { name: 'read_transcription', description: 'Read the selected editable transcription, the state of every queued file, and the processing state.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true, untrustedContentHint: true }, execute: input => {
     if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) throw new Error('Expected empty object');
-    return { status: busy ? 'processing' : $('transcript').value ? 'complete' : 'waiting', text: $('transcript').value };
+    return { status: busy ? 'processing' : items.some(i => i.text) ? 'complete' : 'waiting', text: $('transcript').value, files: items.map(i => ({ name: i.file.name, status: i.status, text: i.text })) };
   } };
   try { Promise.resolve(document.modelContext.registerTool(tool, { signal: lifecycle.signal })).catch(error => console.warn('[mozi] WebMCP registration failed', { name: error.name })); }
   catch (error) { console.warn('[mozi] WebMCP unavailable', { name: error.name }); }
   window.addEventListener('pagehide', () => lifecycle.abort(), { once: true });
 }
+render();

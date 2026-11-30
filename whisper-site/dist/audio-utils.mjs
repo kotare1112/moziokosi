@@ -42,3 +42,12 @@ export function resolveModel(model, language, hasWebGPU) {
   const decoder_model_merged = hasWebGPU ? 'q4' : 'q8';
   return { id: MODELS[model] + (englishOnly ? '.en' : ''), revision: 'main', device: hasWebGPU ? 'webgpu' : 'wasm', dtype: { encoder_model: hasWebGPU && model === 'turbo' ? 'fp16' : 'fp32', decoder_model_merged }, englishOnly };
 }
+export const MAX_FILES = 20;
+export function fileKey(file) {
+  return `${file.name}|${file.size}|${file.lastModified}`;
+}
+// Joins finished transcripts under "■ filename" headings; entries without text are skipped.
+export function combineTranscripts(entries) {
+  const parts = entries.filter(e => typeof e.text === 'string' && e.text.trim()).map(e => `■ ${e.name}\n\n${e.text.trim()}\n\n`);
+  return parts.length ? parts.join('').trimEnd() + '\n' : '';
+}

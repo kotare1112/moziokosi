@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Whisperで音声を文字に。音声ファイルをブラウザー内で文字起こしし、編集・コピー・テキスト保存できるツール。">
+<meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Whisperで音声を文字に。複数の音声ファイルをブラウザー内でまとめて文字起こしし、編集・コピー・テキスト保存できるツール。">
 <title>mozi · 音声文字起こし</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23285e4c'/%3E%3Cpath d='M10 17v6m6-12v18m8-22v26m6-17v8' stroke='%23fff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="./style.css">
@@ -14,9 +14,9 @@
 <div class="intro"><div><p class="eyebrow">AUDIO TO WORDS</p><h1>声を、文字に。</h1><p class="lead">録音した会話も、ひらめきも。Whisperで文字に残そう。</p></div><div class="intro-art" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div></div>
 <div class="workspace">
 <section class="input-panel" aria-labelledby="input-title"><div class="section-title"><span class="step">01</span><h2 id="input-title">音声を選ぶ</h2></div>
-<input id="file-input" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac,.webm,.mp4" hidden>
-<button type="button" class="dropzone" id="dropzone"><span class="upload-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 16V4m-4 4 4-4 4 4M4 16v4h16v-4"/></svg></span><strong>音声ファイルをドロップ</strong><span>またはクリックしてファイルを選択</span><small>MP3 / WAV / M4A など · 最大50 MB・20分</small></button>
-<div id="file-card" class="file-card" hidden><div class="file-heading"><span class="file-icon" aria-hidden="true">♫</span><div class="file-info"><strong id="file-name"></strong><span id="file-meta"></span></div><button class="icon-button" id="remove-file" aria-label="選択したファイルを取り除く">×</button></div><audio id="player" controls preload="metadata" aria-label="選択した音声の再生"></audio></div>
+<input id="file-input" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac,.webm,.mp4" multiple hidden>
+<button type="button" class="dropzone" id="dropzone"><span class="upload-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 16V4m-4 4 4-4 4 4M4 16v4h16v-4"/></svg></span><strong id="dropzone-title">音声ファイルをドロップ（複数選択可）</strong><span id="dropzone-sub">またはクリックしてファイルを選択</span><small>MP3 / WAV / M4A など · 1ファイル最大50 MB・20分 · 最大20ファイル</small></button>
+<div id="file-panel" class="file-panel" hidden><div class="file-list-head"><strong id="file-count"></strong><button type="button" class="tool-button" id="clear-files">すべて削除</button></div><ul id="file-list" class="file-list" aria-label="選んだ音声ファイル"></ul><audio id="player" controls preload="metadata" aria-label="選択した音声の再生" hidden></audio></div>
 <div class="settings"><label for="language">音声の言語</label><select id="language"><option value="japanese">日本語</option><option value="auto">自動検出</option><option value="english">英語</option><option value="chinese">中国語</option><option value="korean">韓国語</option><option value="french">フランス語</option><option value="german">ドイツ語</option><option value="spanish">スペイン語</option></select><p class="field-note">言語を指定すると認識精度が向上します。</p><label for="model">認識モデル</label><select id="model"><option value="small" selected>高精度（Small・既定）</option><option value="base">標準（Base・軽量）</option><option value="turbo">最高精度（Large v3 Turbo・WebGPU必須）</option><option value="lang">言語特化（約1.5GB・WebGPU必須）</option></select><p class="field-note">精度が高いほど初回のダウンロードが大きく、処理も遅くなります。英語では英語専用モデルを自動で使います。言語特化は日本語・中国語・韓国語・ドイツ語で専用モデル、その他の言語ではLarge v3 Turboを使います。</p></div>
 <div class="action-row"><button id="cancel" class="secondary" hidden>キャンセル</button><button id="start" class="primary" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-13h-7z"/></svg><span>文字起こしを開始</span><span aria-hidden="true">→</span></button></div>
 <div id="processing" class="processing" hidden><div><span class="spinner" aria-hidden="true"></span><strong id="process-label">準備しています…</strong></div><progress id="progress" aria-label="処理状況"></progress><p id="process-detail"></p></div>
@@ -24,8 +24,8 @@
 <div class="privacy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6zM8 12l3 3 5-6"/></svg><div><strong>あなたの音声は、あなたの端末に。</strong><p>音声と結果は外部へ送信・保存しません。<br>モデルの取得にはインターネット接続が必要です。</p></div></div>
 </section>
 <section class="result-panel" aria-labelledby="result-title"><div class="result-header"><div class="section-title"><span class="step">02</span><h2 id="result-title">文字起こし結果</h2></div><span id="result-status" class="result-status">待機中</span></div>
-<div class="result-toolbar"><span id="result-filename">TRANSCRIPT</span><div><button id="copy" class="tool-button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg>コピー</button><button id="download" class="tool-button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 17v4h16v-4"/></svg>TXT保存</button></div></div>
-<div id="empty-result" class="empty-result"><div class="document-art" aria-hidden="true"><span class="doc-line"></span><span class="doc-line"></span><span class="doc-line"></span><span class="doc-wave">∿</span></div><h3>ここに、あなたの言葉が並びます。</h3><p>音声ファイルを選んで、文字起こしを始めましょう。<br>結果はそのまま編集して、コピー・保存できます。</p></div>
+<div class="result-toolbar"><span id="result-filename">TRANSCRIPT</span><div><button id="copy" class="tool-button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg>コピー</button><button id="download-all" class="tool-button" disabled title="完了したファイルの結果を1つのテキストにまとめて保存"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 17v4h16v-4"/></svg>すべて保存</button><button id="download" class="tool-button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 17v4h16v-4"/></svg>TXT保存</button></div></div>
+<div id="empty-result" class="empty-result"><div class="document-art" aria-hidden="true"><span class="doc-line"></span><span class="doc-line"></span><span class="doc-line"></span><span class="doc-wave">∿</span></div><h3 id="empty-title">ここに、あなたの言葉が並びます。</h3><p id="empty-text">音声ファイルを選んで（複数可）、文字起こしを始めましょう。<br>結果はそのまま編集して、コピー・保存できます。</p></div>
 <textarea id="transcript" aria-label="文字起こし結果（編集できます）" placeholder="認識された文章が表示されます" hidden spellcheck="false"></textarea>
 <div class="result-bottom"><span id="character-count">0 文字</span><span><span class="keyboard-hint">✎</span> 結果は直接編集できます</span></div></section>
 </div>
