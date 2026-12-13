@@ -22,25 +22,35 @@ export function formatDuration(seconds) {
 export function downloadName(filename) {
   return filename.replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 150) + '.txt';
 }
-const MODELS = { base: 'onnx-community/whisper-base', small: 'onnx-community/whisper-small', turbo: 'onnx-community/whisper-large-v3-turbo' };
-const LANG_MODELS = {
-  japanese: { id: 'onnx-community/kotoba-whisper-v2.2-ONNX', revision: 'main' },
-  chinese: { id: 'subtitleking/belle-whisper-large-v3-turbo-zh-onnx', revision: 'b5233598ee23522e477a67d168ee60e2f3068d38' },
-  korean: { id: 'JaeyeongYang/whisper-large-v3-turbo-korean-onnx', revision: '0544cc0ef462c6feaad6131a8dba634a3a6e1a37' },
-  german: { id: 'flackzz/whisper-large-v3-turbo-german-ONNX', revision: '33cc57e9f096f55e198a41db98844d1d341a58de' },
-};
-export const NEEDS_WEBGPU = 'このモデルはWebGPU対応ブラウザー（最新のChrome/Edge）が必要です。高精度モデルを選んでください。';
-export function resolveModel(model, language, hasWebGPU) {
-  if (model === 'lang') {
-    if (!hasWebGPU) throw new Error(NEEDS_WEBGPU);
-    const { id, revision } = Object.hasOwn(LANG_MODELS, language) ? LANG_MODELS[language] : { id: MODELS.turbo, revision: 'main' };
-    return { id, revision, device: 'webgpu', dtype: { encoder_model: 'fp16', decoder_model_merged: 'q4' }, englishOnly: false };
+export const NEEDS_WEBGPU = 'この文字起こしにはWebGPU対応ブラウザー（最新のChrome/Edge）が必要です。お使いの環境では利用できません。';
+export const MODEL = { id: 'onnx-community/whisper-large-v3-turbo', revision: 'main', device: 'webgpu', dtype: { encoder_model: 'fp16', decoder_model_merged: 'fp16' } };
+// UI language value -> Whisper language and spelling variant.
+const LANGUAGES = { japanese: { whisper: 'japanese', spelling: null }, 'english-us': { whisper: 'english', spelling: 'us' }, 'english-uk': { whisper: 'english', spelling: 'uk' } };
+export function languageSpec(language) {
+  if (!Object.hasOwn(LANGUAGES, language)) throw new Error('Unknown language');
+  return LANGUAGES[language];
+}
+// Japanese has no word spaces; English segments are joined with a space.
+// Whisper can get stuck repeating one phrase ("はっはっはっ…" dozens of times); keep at most `max` consecutive copies.
+export function collapseRepeats(text, max = 4) {
+  return text.replace(new RegExp(`(.{1,20}?)\\1{${max},}`, 'gsu'), (_, unit) => unit.repeat(max));
+}
+export function joinSegments(texts, whisperLanguage) {
+  const text = texts.map(t => collapseRepeats(t.trim())).filter(Boolean).join(whisperLanguage === 'japanese' ? '' : ' ');
+  // Whisper sometimes emits spaces inside Japanese; drop them unless both sides are ASCII (e.g. English words).
+  return whisperLanguage === 'japanese' ? text.replace(/\s+/g, (space, at) => /[\x21-\x7e]/.test(text[at - 1] ?? '') && /[\x21-\x7e]/.test(text[at + space.length] ?? '') ? ' ' : '') : text;
+}
+// Word list typed by the user (one per line or comma-separated) -> Whisper prompt text, or '' when empty.
+export const MAX_WORDS_CHARS = 300;
+export function wordPrompt(text, whisperLanguage) {
+  const words = [...new Set(String(text ?? '').split(/[\n,、，;；]/).map(w => w.trim()).filter(Boolean))];
+  let out = '';
+  for (const w of words) {
+    const next = out ? out + (whisperLanguage === 'japanese' ? '、' : ', ') + w : w;
+    if (next.length > MAX_WORDS_CHARS) break;
+    out = next;
   }
-  if (!Object.hasOwn(MODELS, model)) throw new Error('Unknown model');
-  if (model === 'turbo' && !hasWebGPU) throw new Error(NEEDS_WEBGPU);
-  const englishOnly = language === 'english' && model !== 'turbo';
-  const decoder_model_merged = hasWebGPU ? 'q4' : 'q8';
-  return { id: MODELS[model] + (englishOnly ? '.en' : ''), revision: 'main', device: hasWebGPU ? 'webgpu' : 'wasm', dtype: { encoder_model: hasWebGPU && model === 'turbo' ? 'fp16' : 'fp32', decoder_model_merged }, englishOnly };
+  return out;
 }
 export const MAX_FILES = 20;
 export function fileKey(file) {
@@ -50,4 +60,14 @@ export function fileKey(file) {
 export function combineTranscripts(entries) {
   const parts = entries.filter(e => typeof e.text === 'string' && e.text.trim()).map(e => `■ ${e.name}\n\n${e.text.trim()}\n\n`);
   return parts.length ? parts.join('').trimEnd() + '\n' : '';
+}
+// Rewrites whole words using a lower-case spelling map, keeping the original capitalisation.
+export function convertSpelling(text, map) {
+  return text.replace(/[A-Za-z]+/g, word => {
+    const lower = word.toLowerCase();
+    if (!Object.hasOwn(map, lower)) return word;
+    const next = map[lower];
+    if (word.length > 1 && word === word.toUpperCase()) return next.toUpperCase();
+    return word[0] === word[0].toUpperCase() ? next[0].toUpperCase() + next.slice(1) : next;
+  });
 }

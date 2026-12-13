@@ -2,8 +2,7 @@ import { validateFile, validateDuration, mixToMono, formatDuration, downloadName
 const $ = id => document.getElementById(id);
 let items = [], selected = null, worker = null, objectUrl = null, busy = false, job = 0, autoFollow = true, pending = null, nextId = 1;
 const downloads = new Map();
-const languages = new Set(['auto','japanese','english','chinese','korean','french','german','spanish']);
-const models = new Set(['base','small','turbo','lang']);
+const languages = new Set(['japanese','english-us','english-uk']);
 const EMPTY_TITLE = 'ここに、あなたの言葉が並びます。';
 const EMPTY_TEXT = '音声ファイルを選んで（複数可）、文字起こしを始めましょう。\n結果はそのまま編集して、コピー・保存できます。';
 const STATUS = { waiting: '待機', running: '処理中', done: '完了', error: 'エラー', cancelled: '中止' };
@@ -80,7 +79,7 @@ function render() {
   const todo = items.filter(isProcessable).length;
   $('start').disabled = busy || !todo;
   $('start').querySelector('span').textContent = busy ? '文字起こし中…' : '文字起こしを開始';
-  for (const id of ['dropzone','clear-files','language','model','file-input']) $(id).disabled = busy;
+  for (const id of ['dropzone','clear-files','language','words','file-input']) $(id).disabled = busy;
   $('cancel').hidden = !busy;
   $('processing').hidden = !busy;
   renderList(); renderResult();
@@ -196,14 +195,14 @@ function transcribeOne(audio, currentJob, settings, onStage) {
       current.terminate(); if (worker === current) worker = null;
       fail(Object.assign(new Error('文字起こしを開始できませんでした。接続とブラウザーの設定を確認し、最新版のChromeまたはEdgeでお試しください。'), { loadFailed: true }));
     };
-    current.postMessage({ type: 'transcribe', audio, language: settings.language, model: settings.model }, [audio.buffer]);
+    current.postMessage({ type: 'transcribe', audio, language: settings.language, words: settings.words }, [audio.buffer]);
   });
 }
 async function startTranscription() {
   const targets = items.filter(isProcessable);
   if (busy || !targets.length) throw new Error('文字起こしできる音声ファイルがありません。');
-  const settings = { language: $('language').value, model: $('model').value };
-  if (!models.has(settings.model) || !languages.has(settings.language)) throw new Error('認識モデルまたは言語の設定が正しくありません。ページを再読み込みしてください。');
+  const settings = { language: $('language').value, words: $('words').value };
+  if (!languages.has(settings.language)) throw new Error('言語の設定が正しくありません。ページを再読み込みしてください。');
   const currentJob = ++job, total = targets.length;
   let succeeded = 0, failed = 0, processed = 0;
   autoFollow = true; busy = true; downloads.clear();
@@ -224,7 +223,7 @@ async function startTranscription() {
       if (currentJob !== job) return { status: 'cancelled' };
       const { text } = await transcribeOne(audio, currentJob, settings, data => {
         if (data.type === 'loading') {
-          $('process-detail').textContent = '認識モデルを準備しています。初回のダウンロードには数分かかる場合があります。' + (data.device ? `（${data.device === 'webgpu' ? 'WebGPU' : 'WASM'}で実行）` : '');
+          $('process-detail').textContent = '認識モデルを準備しています。初回のダウンロードには数分かかる場合があります。' + (data.device ? `（WebGPUで実行）` : '');
         } else if (data.type === 'download') {
           downloads.set(data.file, { loaded: data.loaded || 0, total: data.total || 0 });
           const values = [...downloads.values()];
@@ -232,6 +231,8 @@ async function startTranscription() {
           const sum = values.reduce((n, p) => n + p.total, 0);
           // New model files may appear; this tracks bytes, not overall inference progress.
           $('process-detail').textContent = `モデルをダウンロード中 · ${(loaded / 1024 / 1024).toFixed(1)} MB${sum ? ' / ' + (sum / 1024 / 1024).toFixed(1) + ' MB（取得中のファイル）' : ''}`;
+        } else if (data.type === 'progress') {
+          $('process-detail').textContent = `音声を文字にしています（${Math.min(data.done + 1, data.total)} / ${data.total} 区間）`;
         } else if (data.type === 'transcribing') {
           $('process-detail').textContent = '音声を文字にしています。処理時間は音声の長さと端末の性能によって変わります。このページを開いたままお待ちください。';
         }
