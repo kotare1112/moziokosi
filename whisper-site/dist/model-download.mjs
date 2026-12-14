@@ -1,0 +1,76 @@
+// Downloads the large model files into Transformers.js' browser cache before the pipeline asks for them.
+// The stock loader holds the whole file in memory while downloading and keeps nothing if the page dies,
+// which on iPhone Safari (per-page memory limit) means a reload and a fresh 1.6 GB download every time.
+// Here each file arrives in ranged chunks written straight to disk (OPFS), so memory stays at one chunk
+// and a reload resumes where it stopped. The finished file goes into the same cache, under the same key,
+// that Transformers.js reads; the model bytes are identical, only the way they arrive changes.
+export const CACHE_NAME = 'transformers-cache';
+export const CHUNK_BYTES = 16 * 1024 * 1024;
+
+export function modelFileUrls(model, host = 'https://huggingface.co/') {
+  const suffix = { fp32: '', fp16: '_fp16', q8: '_quantized', int8: '_int8', uint8: '_uint8', q4: '_q4', q4f16: '_q4f16', bnb4: '_bnb4' };
+  return Object.entries(model.dtype).map(([name, dtype]) =>
+    `${host}${model.id}/resolve/${encodeURIComponent(model.revision ?? 'main')}/onnx/${name}${suffix[dtype] ?? ''}.onnx`);
+}
+
+// Parses "bytes 0-9/1274342603" → 1274342603.
+export function totalFromContentRange(value) {
+  const m = /\/(\d+)\s*$/.exec(value ?? '');
+  return m ? Number(m[1]) : NaN;
+}
+
+function partName(url) {
+  let h = 0;
+  for (const c of url) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return `part-${h.toString(36)}-${url.split('/').pop()}`;
+}
+
+async function fetchRange(url, start, end) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
+      if (r.status !== 206) throw Object.assign(new Error(`Range request failed (${r.status})`), { fatal: r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429 });
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      if (bytes.length !== end - start + 1) throw new Error('Short model chunk');
+      return { bytes, range: r.headers.get('Content-Range') };
+    } catch (error) {
+      // Phones drop connections; wait up to ~4 minutes in total before giving up (what is on disk is kept).
+      if (error.fatal || attempt >= 9) throw error;
+      await new Promise(res => setTimeout(res, Math.min(30000, 1000 * 2 ** attempt)));
+    }
+  }
+}
+
+// onProgress(loaded, total) is called after every chunk (and once at the start when resuming or cached).
+export async function downloadToCache(url, onProgress = () => {}) {
+  const cache = await caches.open(CACHE_NAME);
+  const root = await navigator.storage.getDirectory();
+  const name = partName(url);
+  const cached = await cache.match(url);
+  if (cached) {
+    await root.removeEntry(name).catch(() => {});
+    const size = Number(cached.headers.get('Content-Length')) || 0;
+    onProgress(size, size);
+    return;
+  }
+  const total = totalFromContentRange((await fetchRange(url, 0, 0)).range);
+  if (!Number.isFinite(total)) throw new Error('Unknown model file size');
+  const handle = await root.getFileHandle(name, { create: true });
+  const access = await handle.createSyncAccessHandle();
+  try {
+    let offset = access.getSize();
+    if (offset > total) { access.truncate(0); offset = 0; }
+    onProgress(offset, total);
+    while (offset < total) {
+      const end = Math.min(offset + CHUNK_BYTES, total) - 1;
+      const { bytes } = await fetchRange(url, offset, end);
+      access.write(bytes, { at: offset });
+      access.flush();
+      offset += bytes.length;
+      onProgress(offset, total);
+    }
+  } finally { access.close(); }
+  const file = await handle.getFile();
+  await cache.put(url, new Response(file, { headers: { 'Content-Length': String(total), 'Content-Type': 'application/octet-stream' } }));
+  await root.removeEntry(name).catch(() => {});
+}

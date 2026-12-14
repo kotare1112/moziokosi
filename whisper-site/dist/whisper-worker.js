@@ -2,7 +2,8 @@
 import { MODEL, NEEDS_WEBGPU, languageSpec, joinSegments, convertSpelling, wordPrompt } from './audio-utils.mjs';
 import { US_TO_UK, UK_TO_US } from './spelling-data.mjs';
 import { speechProbs, groupSegments, fixedSegments, peakLevel } from './vad.mjs';
-let transcriber, T, hasWebGPU;
+import { modelFileUrls, downloadToCache } from './model-download.mjs';
+let transcriber, T, hasWebGPU, loading = null;
 let busy = false;
 // Greedy decoding per VAD group (measured better than beam search here); a segment that cannot be decoded counts as empty.
 // A word list goes in as Whisper's previous-text prompt (<|startofprev|> words), which steers spelling of names and terms.
@@ -34,7 +35,50 @@ async function transcribeSegment(segment, language, prompt) {
   }
   catch (error) { console.warn('[mozi] segment skipped', { name: error?.name, message: error?.message }); return ''; }
 }
+// Loads Whisper and the VAD once, then runs both on a second of silence so the first real file
+// does not wait for GPU shader compilation. The page asks for this as soon as it opens ('preload').
+function ensureModel() {
+  loading ??= (async () => {
+    if (hasWebGPU === undefined) { try { hasWebGPU = !!(await navigator.gpu?.requestAdapter?.()); } catch { hasWebGPU = false; } }
+    if (!hasWebGPU) throw new Error(NEEDS_WEBGPU);
+    self.postMessage({ type: 'loading', device: MODEL.device });
+    // The big ONNX files are fetched one at a time in resumable chunks first (see model-download.mjs).
+    if (navigator.storage?.getDirectory && self.FileSystemFileHandle?.prototype.createSyncAccessHandle) {
+      for (const url of modelFileUrls(MODEL)) {
+        const file = 'onnx/' + url.split('/').pop();
+        await downloadToCache(url, (loaded, total) => self.postMessage({ type: 'download', file, loaded, total }));
+      }
+    }
+    // Building the GPU sessions is the step that needs the most memory; the page remembers it started,
+    // so a tab the browser kills here does not retry automatically on every reopen.
+    self.postMessage({ type: 'building' });
+    T = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js');
+    T.env.allowLocalModels = false;
+    T.env.backends.onnx.wasm.numThreads = 1;
+    T.env.backends.onnx.wasm.proxy = false;
+    const pipe = await T.pipeline('automatic-speech-recognition', MODEL.id, {
+      revision: MODEL.revision, device: MODEL.device, dtype: MODEL.dtype,
+      progress_callback: (p) => {
+        if (p.status === 'progress') self.postMessage({ type: 'download', file: p.file, loaded: p.loaded, total: p.total });
+      },
+    });
+    self.postMessage({ type: 'warming' });
+    await pipe(new Float32Array(16000), { task: 'transcribe', language: 'japanese' });
+    await speechProbs(new Float32Array(512), T);
+    transcriber = pipe;
+    self.postMessage({ type: 'ready' });
+  })().catch(error => { loading = null; throw error; });
+  return loading;
+}
 self.onmessage = async ({ data }) => {
+  if (data.type === 'preload') {
+    try { await ensureModel(); }
+    catch (error) {
+      console.error('[mozi] Model preload failed', { name: error?.name, message: error?.message });
+      self.postMessage({ type: 'preload-error', unsupported: error?.message === NEEDS_WEBGPU });
+    }
+    return;
+  }
   if (busy || data.type !== 'transcribe') return;
   busy = true;
   const { audio } = data;
@@ -42,21 +86,7 @@ self.onmessage = async ({ data }) => {
     if (!(audio instanceof Float32Array) || !audio.length || audio.length > 16000 * 1200) throw new Error('Invalid audio');
     const { whisper: language, spelling } = languageSpec(data.language);
     const prompt = wordPrompt(data.words, language);
-    if (hasWebGPU === undefined) { try { hasWebGPU = !!(await navigator.gpu?.requestAdapter?.()); } catch { hasWebGPU = false; } }
-    if (!hasWebGPU) throw new Error(NEEDS_WEBGPU);
-    if (!transcriber) {
-      self.postMessage({ type: 'loading', device: MODEL.device });
-      T = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js');
-      T.env.allowLocalModels = false;
-      T.env.backends.onnx.wasm.numThreads = 1;
-      T.env.backends.onnx.wasm.proxy = false;
-      transcriber = await T.pipeline('automatic-speech-recognition', MODEL.id, {
-        revision: MODEL.revision, device: MODEL.device, dtype: MODEL.dtype,
-        progress_callback: (p) => {
-          if (p.status === 'progress') self.postMessage({ type: 'download', file: p.file, loaded: p.loaded, total: p.total });
-        },
-      });
-    }
+    await ensureModel();
     self.postMessage({ type: 'transcribing' });
     const probs = await speechProbs(audio, T);
     let groups = groupSegments(probs, audio.length);
@@ -74,7 +104,6 @@ self.onmessage = async ({ data }) => {
     self.postMessage({ type: 'complete', text });
   } catch (error) {
     console.error('[mozi] Whisper worker failed', { name: error?.name, message: error?.message });
-    transcriber = undefined;
     self.postMessage({ type: 'error', message: error?.message === NEEDS_WEBGPU ? error.message : '認識モデルの読み込み、または文字起こしに失敗しました。接続を確認し、短い音声でもう一度お試しください。' });
   } finally { busy = false; }
 };

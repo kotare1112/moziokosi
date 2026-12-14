@@ -1,6 +1,7 @@
 import { validateFile, validateDuration, mixToMono, formatDuration, downloadName, fileKey, combineTranscripts, MAX_FILES, NEEDS_WEBGPU } from './audio-utils.mjs';
 const $ = id => document.getElementById(id);
 let items = [], selected = null, worker = null, objectUrl = null, busy = false, job = 0, autoFollow = true, pending = null, nextId = 1;
+let jobHandler = null, modelState = 'idle';
 const downloads = new Map();
 const languages = new Set(['japanese','english-us','english-uk']);
 const EMPTY_TITLE = 'ここに、あなたの言葉が並びます。';
@@ -175,25 +176,84 @@ async function decodeAudio(selectedFile) {
     return (await offline.startRendering()).getChannelData(0);
   } finally { await context.close(); }
 }
+const MB = bytes => (bytes / 1024 / 1024).toLocaleString('ja-JP', { maximumFractionDigits: 0 });
+function downloadTotals() {
+  const values = [...downloads.values()];
+  return { loaded: values.reduce((n, p) => n + p.loaded, 0), total: values.reduce((n, p) => n + p.total, 0) };
+}
+// The model line under the start button: idle → loading (download / warm-up) → ready, or unsupported / error.
+function renderModel(detail = '') {
+  const text = {
+    loading: detail || '認識モデルを準備しています…',
+    warming: '認識モデルを準備しています…（ダウンロード済み）',
+    ready: '認識モデルの準備ができました。すぐに文字起こしを始められます。',
+    unsupported: NEEDS_WEBGPU,
+    error: '認識モデルを準備できませんでした。「文字起こしを開始」を押すと、もう一度試します。',
+    crashed: '前回、認識モデルの準備中にページが止まりました。この端末ではメモリが足りない可能性があるため、自動では準備しません。「文字起こしを開始」を押すと、もう一度試します。',
+  }[modelState];
+  $('model-status').hidden = !text;
+  $('model-status').textContent = text || '';
+  $('model-status').dataset.state = modelState;
+}
+// Set while the worker builds the model and cleared once it is ready or has failed normally. If it is still set
+// when the page opens, the browser killed the tab mid-build (iPhone Safari's memory limit), so do not preload again.
+const BUILDING_KEY = 'mozi-model-building';
+const building = {
+  get() { try { return localStorage.getItem(BUILDING_KEY) === '1'; } catch { return false; } },
+  set(on) { try { on ? localStorage.setItem(BUILDING_KEY, '1') : localStorage.removeItem(BUILDING_KEY); } catch {} },
+};
+// One worker holds the model for the whole visit. It starts loading as soon as the page opens, so the model is
+// usually ready by the time files are chosen; messages go to the model line and to the running job, if any.
+function getWorker() {
+  if (worker) return worker;
+  const current = worker = new Worker('./whisper-worker.js', { type: 'module' });
+  downloads.clear();
+  current.onmessage = ({ data }) => {
+    if (worker !== current) return;
+    if (data.type === 'download') {
+      downloads.set(data.file, { loaded: data.loaded || 0, total: data.total || 0 });
+      const { loaded, total } = downloadTotals();
+      if (modelState === 'loading') renderModel(`認識モデルを読み込み中 · ${MB(loaded)}${total ? ' / ' + MB(total) : ''} MB`);
+    } else if (data.type === 'building') building.set(true);
+    else if (data.type === 'loading') { if (modelState !== 'loading') { modelState = 'loading'; renderModel(); } }
+    else if (data.type === 'warming') { modelState = 'warming'; renderModel(); }
+    else if (data.type === 'ready') { building.set(false); modelState = 'ready'; renderModel(); }
+    else if (data.type === 'error') building.set(false);
+    else if (data.type === 'preload-error') { building.set(false); modelState = data.unsupported ? 'unsupported' : 'error'; renderModel(); }
+    jobHandler?.onmessage(data);
+  };
+  current.onerror = event => {
+    if (worker !== current) return;
+    console.error('[mozi] Worker unavailable', { message: event.message });
+    current.terminate(); worker = null;
+    modelState = 'error'; renderModel();
+    jobHandler?.onerror();
+  };
+  modelState = 'loading'; renderModel();
+  current.postMessage({ type: 'preload' });
+  return current;
+}
 function transcribeOne(audio, currentJob, settings, onStage) {
   return new Promise((resolve, reject) => {
-    if (!worker) worker = new Worker('./whisper-worker.js', { type: 'module' });
-    const current = worker;
+    const current = getWorker();
     let loaded = false;
     const settle = fn => value => { if (pending?.resolve === done) pending = null; fn(value); };
     const done = settle(resolve), fail = settle(reject);
     pending = { resolve: done };
-    current.onmessage = ({ data }) => {
-      if (currentJob !== job) return;
-      if (data.type === 'complete') done({ text: typeof data.text === 'string' ? data.text.trim() : '' });
-      else if (data.type === 'error') { current.terminate(); if (worker === current) worker = null; fail(Object.assign(new Error(data.message), { loadFailed: !loaded })); }
-      else { if (data.type === 'transcribing') loaded = true; onStage(data); }
-    };
-    current.onerror = event => {
-      if (currentJob !== job) return;
-      console.error('[mozi] Worker unavailable', { message: event.message });
-      current.terminate(); if (worker === current) worker = null;
-      fail(Object.assign(new Error('文字起こしを開始できませんでした。接続とブラウザーの設定を確認し、最新版のChromeまたはEdgeでお試しください。'), { loadFailed: true }));
+    jobHandler = {
+      onmessage: data => {
+        if (currentJob !== job) return;
+        if (data.type === 'complete') done({ text: typeof data.text === 'string' ? data.text.trim() : '' });
+        else if (data.type === 'error') {
+          current.terminate(); if (worker === current) { worker = null; modelState = data.message === NEEDS_WEBGPU ? 'unsupported' : 'error'; renderModel(); }
+          fail(Object.assign(new Error(data.message), { loadFailed: !loaded }));
+        }
+        else { if (data.type === 'transcribing') loaded = true; onStage(data); }
+      },
+      onerror: () => {
+        if (currentJob !== job) return;
+        fail(Object.assign(new Error('文字起こしを開始できませんでした。接続とブラウザーの設定を確認し、最新版のChromeまたはEdgeでお試しください。'), { loadFailed: true }));
+      },
     };
     current.postMessage({ type: 'transcribe', audio, language: settings.language, words: settings.words }, [audio.buffer]);
   });
@@ -205,7 +265,7 @@ async function startTranscription() {
   if (!languages.has(settings.language)) throw new Error('言語の設定が正しくありません。ページを再読み込みしてください。');
   const currentJob = ++job, total = targets.length;
   let succeeded = 0, failed = 0, processed = 0;
-  autoFollow = true; busy = true; downloads.clear();
+  autoFollow = true; busy = true;
   $('notice').hidden = true;
   $('progress').max = total; $('progress').value = 0;
   for (const item of targets) { item.status = 'waiting'; item.error = ''; }
@@ -225,12 +285,11 @@ async function startTranscription() {
         if (data.type === 'loading') {
           $('process-detail').textContent = '認識モデルを準備しています。初回のダウンロードには数分かかる場合があります。' + (data.device ? `（WebGPUで実行）` : '');
         } else if (data.type === 'download') {
-          downloads.set(data.file, { loaded: data.loaded || 0, total: data.total || 0 });
-          const values = [...downloads.values()];
-          const loaded = values.reduce((n, p) => n + p.loaded, 0);
-          const sum = values.reduce((n, p) => n + p.total, 0);
           // New model files may appear; this tracks bytes, not overall inference progress.
-          $('process-detail').textContent = `モデルをダウンロード中 · ${(loaded / 1024 / 1024).toFixed(1)} MB${sum ? ' / ' + (sum / 1024 / 1024).toFixed(1) + ' MB（取得中のファイル）' : ''}`;
+          const { loaded, total } = downloadTotals();
+          $('process-detail').textContent = `モデルをダウンロード中 · ${MB(loaded)} MB${total ? ' / ' + MB(total) + ' MB（取得中のファイル）' : ''}`;
+        } else if (data.type === 'warming') {
+          $('process-detail').textContent = '認識モデルを準備しています（ダウンロード済み）。';
         } else if (data.type === 'progress') {
           $('process-detail').textContent = `音声を文字にしています（${Math.min(data.done + 1, data.total)} / ${data.total} 区間）`;
         } else if (data.type === 'transcribing') {
@@ -264,6 +323,7 @@ $('cancel').onclick = () => {
   worker?.terminate(); worker = null;
   for (const item of items) if (item.status === 'running') item.status = 'cancelled';
   busy = false; render(); notify('文字起こしをキャンセルしました。完了した結果は残っています。');
+  getWorker(); // reload the model (from the browser cache) so the next run starts at once
 };
 $('transcript').oninput = () => { autoFollow = false; if (selected?.status === 'done') selected.text = $('transcript').value; count(); };
 $('copy').onclick = async () => {
@@ -293,3 +353,7 @@ if (document.modelContext?.registerTool) {
   window.addEventListener('pagehide', () => lifecycle.abort(), { once: true });
 }
 render();
+// Ask the browser not to evict the ~1.6 GB cached model under storage pressure (it may still decline).
+navigator.storage?.persist?.().catch(() => {});
+if (building.get()) { modelState = 'crashed'; renderModel(); }
+else getWorker();
