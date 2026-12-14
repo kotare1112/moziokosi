@@ -2,7 +2,7 @@
 import { MODEL, NEEDS_WEBGPU, languageSpec, joinSegments, convertSpelling, wordPrompt } from './audio-utils.mjs';
 import { US_TO_UK, UK_TO_US } from './spelling-data.mjs';
 import { speechProbs, groupSegments, fixedSegments, peakLevel } from './vad.mjs';
-import { modelFileUrls, downloadToCache } from './model-download.mjs';
+import { modelFileUrls, downloadToCache, modelCache } from './model-download.mjs';
 let transcriber, T, hasWebGPU, loading = null;
 let busy = false;
 // Greedy decoding per VAD group (measured better than beam search here); a segment that cannot be decoded counts as empty.
@@ -54,6 +54,8 @@ function ensureModel() {
     self.postMessage({ type: 'building' });
     T = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js');
     T.env.allowLocalModels = false;
+    T.env.useCustomCache = true;
+    T.env.customCache = modelCache();
     T.env.backends.onnx.wasm.numThreads = 1;
     T.env.backends.onnx.wasm.proxy = false;
     const pipe = await T.pipeline('automatic-speech-recognition', MODEL.id, {

@@ -2,8 +2,9 @@
 // The stock loader holds the whole file in memory while downloading and keeps nothing if the page dies,
 // which on iPhone Safari (per-page memory limit) means a reload and a fresh 1.6 GB download every time.
 // Here each file arrives in ranged chunks written straight to disk (OPFS), so memory stays at one chunk
-// and a reload resumes where it stopped. The finished file goes into the same cache, under the same key,
-// that Transformers.js reads; the model bytes are identical, only the way they arrive changes.
+// and a reload resumes where it stopped. The finished file stays in OPFS and Transformers.js reads it from there
+// through modelCache() (env.customCache); copying it into the Cache API made iPhone Safari load the whole file into
+// memory and kill the page. The model bytes are identical, only the way they arrive and are stored changes.
 export const CACHE_NAME = 'transformers-cache';
 export const CHUNK_BYTES = 16 * 1024 * 1024;
 
@@ -19,7 +20,7 @@ export function totalFromContentRange(value) {
   return m ? Number(m[1]) : NaN;
 }
 
-function partName(url) {
+export function partName(url) {
   let h = 0;
   for (const c of url) h = (h * 31 + c.codePointAt(0)) >>> 0;
   return `part-${h.toString(36)}-${url.split('/').pop()}`;
@@ -41,20 +42,45 @@ async function fetchRange(url, start, end) {
   }
 }
 
-// onProgress(loaded, total) is called after every chunk (and once at the start when resuming or cached).
-export async function downloadToCache(url, onProgress = () => {}) {
-  const cache = await caches.open(CACHE_NAME);
-  const root = await navigator.storage.getDirectory();
+async function opfsFile(url) {
   const name = partName(url);
-  const cached = await cache.match(url);
+  try {
+    const root = await navigator.storage.getDirectory();
+    const total = Number(await (await (await root.getFileHandle(name + '.size')).getFile()).text());
+    const file = await (await root.getFileHandle(name)).getFile();
+    return total > 0 && file.size === total ? file : null;
+  } catch { return null; }
+}
+
+// A Cache API look-alike for Transformers.js: finished downloads come from OPFS, everything else (small config
+// files, and model files an earlier version of the site put in the browser cache) from the browser cache.
+export function modelCache() {
+  const browser = caches.open(CACHE_NAME);
+  return {
+    async match(key) {
+      const file = typeof key === 'string' && key.endsWith('.onnx') ? await opfsFile(key) : null;
+      if (file) return new Response(file, { headers: { 'Content-Length': String(file.size), 'Content-Type': 'application/octet-stream' } });
+      return (await browser).match(key);
+    },
+    async put(key, response) { return (await browser).put(key, response); },
+  };
+}
+
+// onProgress(loaded, total) is called after every chunk (and once at the start when resuming or already stored).
+export async function downloadToCache(url, onProgress = () => {}) {
+  const cached = (await opfsFile(url)) ?? (await (await caches.open(CACHE_NAME)).match(url));
   if (cached) {
-    await root.removeEntry(name).catch(() => {});
-    const size = Number(cached.headers.get('Content-Length')) || 0;
+    const size = cached.size ?? (Number(cached.headers.get('Content-Length')) || 0);
     onProgress(size, size);
     return;
   }
+  const root = await navigator.storage.getDirectory();
+  const name = partName(url);
   const total = totalFromContentRange((await fetchRange(url, 0, 0)).range);
   if (!Number.isFinite(total)) throw new Error('Unknown model file size');
+  const sizeAccess = await (await root.getFileHandle(name + '.size', { create: true })).createSyncAccessHandle();
+  try { const bytes = new TextEncoder().encode(String(total)); sizeAccess.truncate(0); sizeAccess.write(bytes, { at: 0 }); sizeAccess.flush(); }
+  finally { sizeAccess.close(); }
   const handle = await root.getFileHandle(name, { create: true });
   const access = await handle.createSyncAccessHandle();
   try {
@@ -70,7 +96,4 @@ export async function downloadToCache(url, onProgress = () => {}) {
       onProgress(offset, total);
     }
   } finally { access.close(); }
-  const file = await handle.getFile();
-  await cache.put(url, new Response(file, { headers: { 'Content-Length': String(total), 'Content-Type': 'application/octet-stream' } }));
-  await root.removeEntry(name).catch(() => {});
 }
