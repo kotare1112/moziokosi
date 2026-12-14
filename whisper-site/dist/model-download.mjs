@@ -8,10 +8,16 @@
 export const CACHE_NAME = 'transformers-cache';
 export const CHUNK_BYTES = 16 * 1024 * 1024;
 
-export function modelFileUrls(model, host = 'https://huggingface.co/') {
+// Model files as Transformers.js requests them: from Hugging Face, or for a `local` model from <origin>/models/<id>/.
+export function modelBase(model, origin) {
+  return model.local ? `${origin}/models/${model.id}/` : `https://huggingface.co/${model.id}/resolve/${encodeURIComponent(model.revision ?? 'main')}/`;
+}
+export function modelFileUrls(model, origin) {
   const suffix = { fp32: '', fp16: '_fp16', q8: '_quantized', int8: '_int8', uint8: '_uint8', q4: '_q4', q4f16: '_q4f16', bnb4: '_bnb4' };
-  return Object.entries(model.dtype).map(([name, dtype]) =>
-    `${host}${model.id}/resolve/${encodeURIComponent(model.revision ?? 'main')}/onnx/${name}${suffix[dtype] ?? ''}.onnx`);
+  return Object.entries(model.dtype).flatMap(([name, dtype]) => {
+    const url = `${modelBase(model, origin)}onnx/${name}${suffix[dtype] ?? ''}.onnx`;
+    return model.externalData?.[name] ? [url, url + '_data'] : [url];
+  });
 }
 
 // Parses "bytes 0-9/1274342603" → 1274342603.
@@ -29,7 +35,8 @@ export function partName(url) {
 async function fetchRange(url, start, end) {
   for (let attempt = 0; ; attempt++) {
     try {
-      const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
+      // no-store: a revalidation would turn the ranged request into a 304 without bytes.
+      const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, cache: 'no-store' });
       if (r.status !== 206) throw Object.assign(new Error(`Range request failed (${r.status})`), { fatal: r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429 });
       const bytes = new Uint8Array(await r.arrayBuffer());
       if (bytes.length !== end - start + 1) throw new Error('Short model chunk');
@@ -54,11 +61,13 @@ async function opfsFile(url) {
 
 // A Cache API look-alike for Transformers.js: finished downloads come from OPFS, everything else (small config
 // files, and model files an earlier version of the site put in the browser cache) from the browser cache.
-export function modelCache() {
+// gate(key), if given, is awaited before a model file is handed out (used to load the models one after another).
+export function modelCache(gate = async () => {}) {
   const browser = caches.open(CACHE_NAME);
   return {
     async match(key) {
-      const file = typeof key === 'string' && key.endsWith('.onnx') ? await opfsFile(key) : null;
+      if (typeof key === 'string' && /\.onnx(_data)?$/.test(key)) await gate(key);
+      const file = typeof key === 'string' && /\.onnx(_data)?$/.test(key) ? await opfsFile(key) : null;
       if (file) return new Response(file, { headers: { 'Content-Length': String(file.size), 'Content-Type': 'application/octet-stream' } });
       return (await browser).match(key);
     },

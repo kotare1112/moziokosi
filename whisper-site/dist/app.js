@@ -189,8 +189,9 @@ function renderModel(detail = '') {
     ready: '認識モデルの準備ができました。すぐに文字起こしを始められます。',
     unsupported: NEEDS_WEBGPU,
     error: '認識モデルを準備できませんでした。「文字起こしを開始」を押すと、もう一度試します。',
+    tiny: '【テスト】とても小さい認識モデル（約76 MB）で動くかを試します。精度は低いです。「文字起こしを開始」を押したときに準備します。',
     manual: 'スマートフォンでは、パソコンより軽い認識モデル（約560 MB）を使います。精度は少し下がります。「文字起こしを開始」を押したときに準備します。',
-    crashed: '前回、認識モデルの準備中にページが止まりました。この端末ではメモリが足りない可能性があるため、自動では準備しません。「文字起こしを開始」を押すと、もう一度試します。',
+    crashed: `前回、認識モデルの準備中にページが止まりました（止まった所: ${lastStep()}）。自動では準備しません。「文字起こしを開始」を押すと、もう一度試します。`,
   }[modelState];
   $('model-status').hidden = !text;
   $('model-status').textContent = text || '';
@@ -200,7 +201,8 @@ function renderModel(detail = '') {
 // when the page opens, the browser killed the tab mid-build (iPhone Safari's memory limit), so do not preload again.
 // The value names the model, so a crash with the big model does not block the phone's light one.
 const BUILDING_KEY = 'mozi-model-building';
-const buildingModel = () => isPhone ? 'light' : 'full';
+const STEP_KEY = 'mozi-model-step';
+const buildingModel = () => testTiny ? 'tiny' : isPhone ? 'light' : 'full';
 const building = {
   get() { try { return localStorage.getItem(BUILDING_KEY) === buildingModel(); } catch { return false; } },
   set(on) { try { on ? localStorage.setItem(BUILDING_KEY, buildingModel()) : localStorage.removeItem(BUILDING_KEY); } catch {} },
@@ -208,11 +210,13 @@ const building = {
 // Phones (iPhone Safari above all) cannot hold the fp16 model: they load the light one (whisper-worker.js?phone)
 // and never start loading unasked on page open.
 const isPhone = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+function lastStep() { try { return localStorage.getItem(STEP_KEY) || '不明'; } catch { return '不明'; } }
+const testTiny = new URLSearchParams(location.search).get('test') === 'tiny';
 // One worker holds the model for the whole visit. It starts loading as soon as the page opens, so the model is
 // usually ready by the time files are chosen; messages go to the model line and to the running job, if any.
 function getWorker() {
   if (worker) return worker;
-  const current = worker = new Worker(isPhone ? './whisper-worker.js?phone' : './whisper-worker.js', { type: 'module' });
+  const current = worker = new Worker(testTiny ? './whisper-worker.js?test=tiny' : isPhone ? './whisper-worker.js?phone' : './whisper-worker.js', { type: 'module' });
   downloads.clear();
   current.onmessage = ({ data }) => {
     if (worker !== current) return;
@@ -221,6 +225,7 @@ function getWorker() {
       const { loaded, total } = downloadTotals();
       if (modelState === 'loading') renderModel(`認識モデルを読み込み中 · ${MB(loaded)}${total ? ' / ' + MB(total) : ''} MB`);
     } else if (data.type === 'building') building.set(true);
+    else if (data.type === 'step') { console.info('[mozi] step', data.name); try { localStorage.setItem(STEP_KEY, data.name); } catch {} }
     else if (data.type === 'loading') { if (modelState !== 'loading') { modelState = 'loading'; renderModel(); } }
     else if (data.type === 'warming') { modelState = 'warming'; renderModel(); }
     else if (data.type === 'ready') { building.set(false); modelState = 'ready'; renderModel(); }
@@ -362,5 +367,6 @@ render();
 // Ask the browser not to evict the ~1.6 GB cached model under storage pressure (it may still decline).
 navigator.storage?.persist?.().catch(() => {});
 if (building.get()) { modelState = 'crashed'; renderModel(); }
+else if (testTiny) { modelState = 'tiny'; renderModel(); }
 else if (isPhone) { modelState = 'manual'; renderModel(); }
 else getWorker();
