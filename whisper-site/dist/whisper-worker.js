@@ -74,7 +74,7 @@ function ensureModel() {
       step('ダウンロード');
       for (const url of modelFileUrls(ACTIVE, self.location.origin)) {
         const file = 'onnx/' + url.split('/').pop();
-        await downloadToCache(url, (loaded, total) => { sizes.set(url, total); self.postMessage({ type: 'download', file, loaded, total }); });
+        await downloadToCache(url, (loaded, total) => { sizes.set(url, total); self.postMessage({ type: 'download', file, loaded, total }); }, { pieces: !!ACTIVE.local });
       }
     }
     // Building the GPU sessions is the step that needs the most memory; the page remembers it started,

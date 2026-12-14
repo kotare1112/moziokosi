@@ -5,7 +5,7 @@ This writes the same q4f16 weights in ONNX external-data form (the runtime then 
 stores the decoder's transposed token embedding as a weight instead of a Transpose inside both If branches
 (each branch otherwise folds its own 133 MB copy at load). The arithmetic is unchanged.
 Files over 24 MB are cut into .partNNN pieces plus a .parts.json manifest (Workers assets allow 25 MiB per file);
-src/worker.js serves them as one file, with Range support.
+the page downloads the pieces one by one and writes them back into one file (dist/model-download.mjs).
 
 Usage: oxvenv/bin/python tools/build-mobile-model.py   (needs: pip install onnx numpy)
 """

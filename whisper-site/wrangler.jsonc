@@ -1,15 +1,11 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "mozi-whisper",
-  "main": "src/worker.js",
   "compatibility_date": "2026-11-04",
   "observability": {
     "enabled": true
   },
   "assets": {
-    "directory": "dist",
-    "binding": "ASSETS",
-    // Only the split model files need the script (src/worker.js); everything else is served as plain assets.
-    "run_worker_first": ["/models/*"]
+    "directory": "dist"
   }
 }

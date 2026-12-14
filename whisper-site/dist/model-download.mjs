@@ -1,4 +1,4 @@
-// Downloads the large model files into Transformers.js' browser cache before the pipeline asks for them.
+// Downloads the large model files into the page's storage (OPFS) before the pipeline asks for them.
 // The stock loader holds the whole file in memory while downloading and keeps nothing if the page dies,
 // which on iPhone Safari (per-page memory limit) means a reload and a fresh 1.6 GB download every time.
 // Here each file arrives in ranged chunks written straight to disk (OPFS), so memory stays at one chunk
@@ -32,14 +32,16 @@ export function partName(url) {
   return `part-${h.toString(36)}-${url.split('/').pop()}`;
 }
 
-async function fetchRange(url, start, end) {
+// GETs a file (or one byte range of it) with retries; no-store, since a revalidation would answer 304 without bytes.
+async function fetchBytes(url, { start, end, length } = {}) {
+  const ranged = start !== undefined;
   for (let attempt = 0; ; attempt++) {
     try {
-      // no-store: a revalidation would turn the ranged request into a 304 without bytes.
-      const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, cache: 'no-store' });
-      if (r.status !== 206) throw Object.assign(new Error(`Range request failed (${r.status})`), { fatal: r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429 });
+      const r = await fetch(url, { cache: 'no-store', ...(ranged ? { headers: { Range: `bytes=${start}-${end}` } } : {}) });
+      if (r.status !== (ranged ? 206 : 200)) throw Object.assign(new Error(`Model request failed (${r.status})`), { fatal: r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429 });
       const bytes = new Uint8Array(await r.arrayBuffer());
-      if (bytes.length !== end - start + 1) throw new Error('Short model chunk');
+      const want = ranged ? end - start + 1 : length;
+      if (want !== undefined && bytes.length !== want) throw new Error('Short model chunk');
       return { bytes, range: r.headers.get('Content-Range') };
     } catch (error) {
       // Phones drop connections; wait up to ~4 minutes in total before giving up (what is on disk is kept).
@@ -47,6 +49,31 @@ async function fetchRange(url, start, end) {
       await new Promise(res => setTimeout(res, Math.min(30000, 1000 * 2 ** attempt)));
     }
   }
+}
+
+// How a file arrives: { total, next(offset) → { at, bytes } }. Hugging Face files come in 16 MB ranges. Files on this
+// site (pieces: true) are plain static assets: one GET, or for files over the 25 MiB asset limit, name.partNNN
+// pieces listed in name.parts.json (tools/build-mobile-model.py), fetched whole and written at their offsets.
+async function source(url, pieces) {
+  if (!pieces) {
+    const total = totalFromContentRange((await fetchBytes(url, { start: 0, end: 0 })).range);
+    if (!Number.isFinite(total)) throw new Error('Unknown model file size');
+    return { total, next: async offset => ({ at: offset, bytes: (await fetchBytes(url, { start: offset, end: Math.min(offset + CHUNK_BYTES, total) - 1 })).bytes }) };
+  }
+  const manifest = await fetch(url + '.parts.json', { cache: 'no-store' });
+  if (!manifest.ok) {
+    const { bytes } = await fetchBytes(url);
+    return { total: bytes.length, next: async () => ({ at: 0, bytes }) };
+  }
+  const { size, parts } = await manifest.json();
+  const starts = parts.map((_, i) => parts.slice(0, i).reduce((n, len) => n + len, 0));
+  return {
+    total: size,
+    next: async offset => {
+      const i = starts.findLastIndex(start => start <= offset); // a partly written piece is fetched again from its start
+      return { at: starts[i], bytes: (await fetchBytes(`${url}.part${String(i).padStart(3, '0')}`, { length: parts[i] })).bytes };
+    },
+  };
 }
 
 async function opfsFile(url) {
@@ -76,7 +103,7 @@ export function modelCache(gate = async () => {}) {
 }
 
 // onProgress(loaded, total) is called after every chunk (and once at the start when resuming or already stored).
-export async function downloadToCache(url, onProgress = () => {}) {
+export async function downloadToCache(url, onProgress = () => {}, { pieces = false } = {}) {
   const cached = (await opfsFile(url)) ?? (await (await caches.open(CACHE_NAME)).match(url));
   if (cached) {
     const size = cached.size ?? (Number(cached.headers.get('Content-Length')) || 0);
@@ -85,8 +112,7 @@ export async function downloadToCache(url, onProgress = () => {}) {
   }
   const root = await navigator.storage.getDirectory();
   const name = partName(url);
-  const total = totalFromContentRange((await fetchRange(url, 0, 0)).range);
-  if (!Number.isFinite(total)) throw new Error('Unknown model file size');
+  const { total, next } = await source(url, pieces);
   const sizeAccess = await (await root.getFileHandle(name + '.size', { create: true })).createSyncAccessHandle();
   try { const bytes = new TextEncoder().encode(String(total)); sizeAccess.truncate(0); sizeAccess.write(bytes, { at: 0 }); sizeAccess.flush(); }
   finally { sizeAccess.close(); }
@@ -97,11 +123,10 @@ export async function downloadToCache(url, onProgress = () => {}) {
     if (offset > total) { access.truncate(0); offset = 0; }
     onProgress(offset, total);
     while (offset < total) {
-      const end = Math.min(offset + CHUNK_BYTES, total) - 1;
-      const { bytes } = await fetchRange(url, offset, end);
-      access.write(bytes, { at: offset });
+      const { at, bytes } = await next(offset);
+      access.write(bytes, { at });
       access.flush();
-      offset += bytes.length;
+      offset = at + bytes.length;
       onProgress(offset, total);
     }
   } finally { access.close(); }
