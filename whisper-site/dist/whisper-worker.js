@@ -1,8 +1,10 @@
 // Inference runs in a dedicated worker; no audio is uploaded.
-import { MODEL, NEEDS_WEBGPU, languageSpec, joinSegments, convertSpelling, wordPrompt } from './audio-utils.mjs';
+import { MODEL, MODEL_PHONE, NEEDS_WEBGPU, languageSpec, joinSegments, convertSpelling, wordPrompt } from './audio-utils.mjs';
 import { US_TO_UK, UK_TO_US } from './spelling-data.mjs';
 import { speechProbs, groupSegments, fixedSegments, peakLevel } from './vad.mjs';
-import { modelFileUrls, downloadToCache, modelCache } from './model-download.mjs';
+import { modelFileUrls, downloadToCache, modelCache, removeOtherModels } from './model-download.mjs';
+// The page opens this worker as whisper-worker.js?phone on phones, which load the light model.
+const ACTIVE = new URL(self.location.href).searchParams.has('phone') ? MODEL_PHONE : MODEL;
 let transcriber, T, hasWebGPU, loading = null;
 let busy = false;
 // Greedy decoding per VAD group (measured better than beam search here); a segment that cannot be decoded counts as empty.
@@ -41,10 +43,11 @@ function ensureModel() {
   loading ??= (async () => {
     if (hasWebGPU === undefined) { try { hasWebGPU = !!(await navigator.gpu?.requestAdapter?.()); } catch { hasWebGPU = false; } }
     if (!hasWebGPU) throw new Error(NEEDS_WEBGPU);
-    self.postMessage({ type: 'loading', device: MODEL.device });
+    self.postMessage({ type: 'loading', device: ACTIVE.device });
     // The big ONNX files are fetched one at a time in resumable chunks first (see model-download.mjs).
     if (navigator.storage?.getDirectory && self.FileSystemFileHandle?.prototype.createSyncAccessHandle) {
-      for (const url of modelFileUrls(MODEL)) {
+      await removeOtherModels(modelFileUrls(ACTIVE)).catch(() => {});
+      for (const url of modelFileUrls(ACTIVE)) {
         const file = 'onnx/' + url.split('/').pop();
         await downloadToCache(url, (loaded, total) => self.postMessage({ type: 'download', file, loaded, total }));
       }
@@ -58,8 +61,8 @@ function ensureModel() {
     T.env.customCache = modelCache();
     T.env.backends.onnx.wasm.numThreads = 1;
     T.env.backends.onnx.wasm.proxy = false;
-    const pipe = await T.pipeline('automatic-speech-recognition', MODEL.id, {
-      revision: MODEL.revision, device: MODEL.device, dtype: MODEL.dtype,
+    const pipe = await T.pipeline('automatic-speech-recognition', ACTIVE.id, {
+      revision: ACTIVE.revision, device: ACTIVE.device, dtype: ACTIVE.dtype,
       progress_callback: (p) => {
         if (p.status === 'progress') self.postMessage({ type: 'download', file: p.file, loaded: p.loaded, total: p.total });
       },

@@ -97,3 +97,13 @@ export async function downloadToCache(url, onProgress = () => {}) {
     }
   } finally { access.close(); }
 }
+
+// Deletes downloads (finished or partial) of model files that are not in keepUrls, e.g. the 1.6 GB fp16 files
+// a phone fetched before it switched to the light model.
+export async function removeOtherModels(keepUrls) {
+  const keep = new Set(keepUrls.flatMap(u => [partName(u), partName(u) + '.size']));
+  const root = await navigator.storage.getDirectory();
+  const names = [];
+  for await (const name of root.keys()) if (name.startsWith('part-') && !keep.has(name)) names.push(name);
+  for (const name of names) await root.removeEntry(name).catch(() => {});
+}

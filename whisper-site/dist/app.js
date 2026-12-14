@@ -189,7 +189,7 @@ function renderModel(detail = '') {
     ready: '認識モデルの準備ができました。すぐに文字起こしを始められます。',
     unsupported: NEEDS_WEBGPU,
     error: '認識モデルを準備できませんでした。「文字起こしを開始」を押すと、もう一度試します。',
-    manual: 'スマートフォンでは、「文字起こしを開始」を押したときに認識モデルを準備します（約1.6 GB）。',
+    manual: 'スマートフォンでは、パソコンより軽い認識モデル（約560 MB）を使います。精度は少し下がります。「文字起こしを開始」を押したときに準備します。',
     crashed: '前回、認識モデルの準備中にページが止まりました。この端末ではメモリが足りない可能性があるため、自動では準備しません。「文字起こしを開始」を押すと、もう一度試します。',
   }[modelState];
   $('model-status').hidden = !text;
@@ -198,16 +198,21 @@ function renderModel(detail = '') {
 }
 // Set while the worker builds the model and cleared once it is ready or has failed normally. If it is still set
 // when the page opens, the browser killed the tab mid-build (iPhone Safari's memory limit), so do not preload again.
+// The value names the model, so a crash with the big model does not block the phone's light one.
 const BUILDING_KEY = 'mozi-model-building';
+const buildingModel = () => isPhone ? 'light' : 'full';
 const building = {
-  get() { try { return localStorage.getItem(BUILDING_KEY) === '1'; } catch { return false; } },
-  set(on) { try { on ? localStorage.setItem(BUILDING_KEY, '1') : localStorage.removeItem(BUILDING_KEY); } catch {} },
+  get() { try { return localStorage.getItem(BUILDING_KEY) === buildingModel(); } catch { return false; } },
+  set(on) { try { on ? localStorage.setItem(BUILDING_KEY, buildingModel()) : localStorage.removeItem(BUILDING_KEY); } catch {} },
 };
+// Phones (iPhone Safari above all) cannot hold the fp16 model: they load the light one (whisper-worker.js?phone)
+// and never start loading unasked on page open.
+const isPhone = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 // One worker holds the model for the whole visit. It starts loading as soon as the page opens, so the model is
 // usually ready by the time files are chosen; messages go to the model line and to the running job, if any.
 function getWorker() {
   if (worker) return worker;
-  const current = worker = new Worker('./whisper-worker.js', { type: 'module' });
+  const current = worker = new Worker(isPhone ? './whisper-worker.js?phone' : './whisper-worker.js', { type: 'module' });
   downloads.clear();
   current.onmessage = ({ data }) => {
     if (worker !== current) return;
@@ -356,8 +361,6 @@ if (document.modelContext?.registerTool) {
 render();
 // Ask the browser not to evict the ~1.6 GB cached model under storage pressure (it may still decline).
 navigator.storage?.persist?.().catch(() => {});
-// Phones (iPhone Safari above all) can be killed by the model's memory use; never start that unasked on page open.
-const isPhone = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 if (building.get()) { modelState = 'crashed'; renderModel(); }
 else if (isPhone) { modelState = 'manual'; renderModel(); }
 else getWorker();

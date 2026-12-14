@@ -24,6 +24,9 @@ export function downloadName(filename) {
 }
 export const NEEDS_WEBGPU = 'この文字起こしにはWebGPU対応ブラウザー（最新のChrome/Edge）が必要です。お使いの環境では利用できません。';
 export const MODEL = { id: 'onnx-community/whisper-large-v3-turbo', revision: 'main', device: 'webgpu', dtype: { encoder_model: 'fp16', decoder_model_merged: 'fp16' } };
+// Phones (iPhone Safari) are killed while building the fp16 sessions, so they get the 4-bit weights (~560 MB).
+// Measured error vs MODEL: ja 5.28 vs 4.79 %, ja long 7.22 vs 6.78, en 4.39 vs 4.31, en long 5.25 vs 4.35, Hear Here 0.53 vs 0.37.
+export const MODEL_PHONE = { ...MODEL, dtype: { encoder_model: 'q4f16', decoder_model_merged: 'q4f16' } };
 // UI language value -> Whisper language and spelling variant.
 const LANGUAGES = { japanese: { whisper: 'japanese', spelling: null }, 'english-us': { whisper: 'english', spelling: 'us' }, 'english-uk': { whisper: 'english', spelling: 'uk' } };
 export function languageSpec(language) {
