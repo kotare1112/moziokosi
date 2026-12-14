@@ -189,6 +189,7 @@ function renderModel(detail = '') {
     ready: '認識モデルの準備ができました。すぐに文字起こしを始められます。',
     unsupported: NEEDS_WEBGPU,
     error: '認識モデルを準備できませんでした。「文字起こしを開始」を押すと、もう一度試します。',
+    manual: 'スマートフォンでは、「文字起こしを開始」を押したときに認識モデルを準備します（約1.6 GB）。',
     crashed: '前回、認識モデルの準備中にページが止まりました。この端末ではメモリが足りない可能性があるため、自動では準備しません。「文字起こしを開始」を押すと、もう一度試します。',
   }[modelState];
   $('model-status').hidden = !text;
@@ -355,5 +356,8 @@ if (document.modelContext?.registerTool) {
 render();
 // Ask the browser not to evict the ~1.6 GB cached model under storage pressure (it may still decline).
 navigator.storage?.persist?.().catch(() => {});
+// Phones (iPhone Safari above all) can be killed by the model's memory use; never start that unasked on page open.
+const isPhone = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 if (building.get()) { modelState = 'crashed'; renderModel(); }
+else if (isPhone) { modelState = 'manual'; renderModel(); }
 else getWorker();
