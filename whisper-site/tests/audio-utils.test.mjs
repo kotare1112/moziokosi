@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateFile, validateDuration, mixToMono, downloadName, fileKey, combineTranscripts, convertSpelling, languageSpec, joinSegments, collapseRepeats, wordPrompt, MAX_WORDS_CHARS, MODEL, NEEDS_WEBGPU, MAX_FILES, MAX_BYTES, MAX_SECONDS } from '../dist/audio-utils.mjs';
+import { encodeWav, toBase64, validateFile, validateDuration, mixToMono, downloadName, fileKey, combineTranscripts, convertSpelling, languageSpec, joinSegments, collapseRepeats, wordPrompt, MAX_WORDS_CHARS, MODEL, NEEDS_WEBGPU, MAX_FILES, MAX_BYTES, MAX_SECONDS } from '../dist/audio-utils.mjs';
 import { US_TO_UK, UK_TO_US } from '../dist/spelling-data.mjs';
 import { groupSegments, fixedSegments, peakLevel } from '../dist/vad.mjs';
 test('reject empty, oversized, and unsupported files before decoding', () => {
@@ -113,4 +113,20 @@ test('wordPrompt joins a typed word list and caps its length', () => {
   assert.equal(wordPrompt('  \n ', 'english'), '');
   assert.equal(wordPrompt(undefined, 'japanese'), '');
   assert.ok(wordPrompt(Array.from({ length: 200 }, (_, i) => 'word' + i).join('\n'), 'english').length <= MAX_WORDS_CHARS);
+});
+test('encodeWav writes a 16 kHz mono 16-bit PCM WAV with clamped samples', () => {
+  const wav = encodeWav(Float32Array.from([0, 1, -1, 2, -2, 0.5]));
+  const view = new DataView(wav.buffer);
+  const tag = at => String.fromCharCode(...wav.subarray(at, at + 4));
+  assert.equal(wav.length, 44 + 12);
+  assert.deepEqual([tag(0), tag(8), tag(12), tag(36)], ['RIFF', 'WAVE', 'fmt ', 'data']);
+  assert.equal(view.getUint32(4, true), 36 + 12);
+  assert.deepEqual([view.getUint16(20, true), view.getUint16(22, true), view.getUint32(24, true), view.getUint16(34, true), view.getUint32(40, true)], [1, 1, 16000, 16, 12]);
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map(i => view.getInt16(44 + i * 2, true)), [0, 32767, -32768, 32767, -32768, 16384]);
+});
+test('toBase64 matches Buffer and handles arrays larger than one chunk', () => {
+  assert.equal(toBase64(new Uint8Array(0)), '');
+  assert.equal(toBase64(Uint8Array.from([1, 2, 3, 4])), 'AQIDBA==');
+  const big = Uint8Array.from({ length: 0x8000 * 5 + 7 }, (_, i) => i % 251);
+  assert.equal(toBase64(big), Buffer.from(big).toString('base64'));
 });

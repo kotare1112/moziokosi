@@ -186,11 +186,10 @@ function renderModel(detail = '') {
   const text = {
     loading: detail || '認識モデルを準備しています…',
     warming: '認識モデルを準備しています…（ダウンロード済み）',
-    ready: '認識モデルの準備ができました。すぐに文字起こしを始められます。',
+    ready: isPhone && !testTiny ? '準備ができました。音声はCloudflareのサーバーに送って文字起こしします（パソコン版と同じ認識モデル）。' : '認識モデルの準備ができました。すぐに文字起こしを始められます。',
     unsupported: NEEDS_WEBGPU,
-    error: '認識モデルを準備できませんでした。「文字起こしを開始」を押すと、もう一度試します。',
+    error: `認識モデルを準備できませんでした（止まった所: ${lastStep()}／エラー: ${lastError || '不明'}）。「文字起こしを開始」を押すと、もう一度試します。`,
     tiny: '【テスト】とても小さい認識モデル（約76 MB）で動くかを試します。精度は低いです。「文字起こしを開始」を押したときに準備します。',
-    manual: 'スマートフォンでは、パソコンより軽い認識モデル（約560 MB）を使います。精度は少し下がります。「文字起こしを開始」を押したときに準備します。',
     crashed: `前回、認識モデルの準備中にページが止まりました（止まった所: ${lastStep()}）。自動では準備しません。「文字起こしを開始」を押すと、もう一度試します。`,
   }[modelState];
   $('model-status').hidden = !text;
@@ -202,21 +201,22 @@ function renderModel(detail = '') {
 // The value names the model, so a crash with the big model does not block the phone's light one.
 const BUILDING_KEY = 'mozi-model-building';
 const STEP_KEY = 'mozi-model-step';
-const buildingModel = () => testTiny ? 'tiny' : isPhone ? 'light' : 'full';
+const buildingModel = () => testTiny ? 'tiny' : 'full';
 const building = {
   get() { try { return localStorage.getItem(BUILDING_KEY) === buildingModel(); } catch { return false; } },
   set(on) { try { on ? localStorage.setItem(BUILDING_KEY, buildingModel()) : localStorage.removeItem(BUILDING_KEY); } catch {} },
 };
-// Phones (iPhone Safari above all) cannot hold the fp16 model: they load the light one (whisper-worker.js?phone)
-// and never start loading unasked on page open.
+// Phones (iPhone Safari above all) cannot hold the fp16 model: they send each speech segment to the server
+// (whisper-worker.js?cloud, Workers AI) and only run the VAD here. The old on-device light model (?phone) is not used now.
 const isPhone = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+let lastError = '';
 function lastStep() { try { return localStorage.getItem(STEP_KEY) || '不明'; } catch { return '不明'; } }
 const testTiny = new URLSearchParams(location.search).get('test') === 'tiny';
 // One worker holds the model for the whole visit. It starts loading as soon as the page opens, so the model is
 // usually ready by the time files are chosen; messages go to the model line and to the running job, if any.
 function getWorker() {
   if (worker) return worker;
-  const current = worker = new Worker(testTiny ? './whisper-worker.js?test=tiny' : isPhone ? './whisper-worker.js?phone' : './whisper-worker.js', { type: 'module' });
+  const current = worker = new Worker(testTiny ? './whisper-worker.js?test=tiny' : isPhone ? './whisper-worker.js?cloud' : './whisper-worker.js', { type: 'module' });
   downloads.clear();
   current.onmessage = ({ data }) => {
     if (worker !== current) return;
@@ -224,13 +224,13 @@ function getWorker() {
       downloads.set(data.file, { loaded: data.loaded || 0, total: data.total || 0 });
       const { loaded, total } = downloadTotals();
       if (modelState === 'loading') renderModel(`認識モデルを読み込み中 · ${MB(loaded)}${total ? ' / ' + MB(total) : ''} MB`);
-    } else if (data.type === 'building') building.set(true);
+    } else if (data.type === 'building') { if (!isPhone || testTiny) building.set(true); }
     else if (data.type === 'step') { console.info('[mozi] step', data.name); try { localStorage.setItem(STEP_KEY, data.name); } catch {} }
     else if (data.type === 'loading') { if (modelState !== 'loading') { modelState = 'loading'; renderModel(); } }
     else if (data.type === 'warming') { modelState = 'warming'; renderModel(); }
     else if (data.type === 'ready') { building.set(false); modelState = 'ready'; renderModel(); }
-    else if (data.type === 'error') building.set(false);
-    else if (data.type === 'preload-error') { building.set(false); modelState = data.unsupported ? 'unsupported' : 'error'; renderModel(); }
+    else if (data.type === 'error') { building.set(false); lastError = data.detail; }
+    else if (data.type === 'preload-error') { building.set(false); lastError = data.detail; modelState = data.unsupported ? 'unsupported' : 'error'; renderModel(); }
     jobHandler?.onmessage(data);
   };
   current.onerror = event => {
@@ -256,8 +256,10 @@ function transcribeOne(audio, currentJob, settings, onStage) {
         if (currentJob !== job) return;
         if (data.type === 'complete') done({ text: typeof data.text === 'string' ? data.text.trim() : '' });
         else if (data.type === 'error') {
-          current.terminate(); if (worker === current) { worker = null; modelState = data.message === NEEDS_WEBGPU ? 'unsupported' : 'error'; renderModel(); }
-          fail(Object.assign(new Error(data.message), { loadFailed: !loaded }));
+          // A failed server request (phones) says nothing about the model, so the model line is just cleared.
+          current.terminate(); if (worker === current) { worker = null; modelState = data.cloud ? 'idle' : data.message === NEEDS_WEBGPU ? 'unsupported' : 'error'; renderModel(); }
+          // Once the day's free allocation is used up, every remaining file would fail the same way.
+          fail(Object.assign(new Error(data.message), { loadFailed: !loaded || !!data.fatal }));
         }
         else { if (data.type === 'transcribing') loaded = true; onStage(data); }
       },
@@ -287,7 +289,7 @@ async function startTranscription() {
     const label = `${index + 1} / ${total} 件目: ${item.file.name}`;
     item.status = 'running'; item.error = '';
     $('process-label').textContent = label;
-    $('process-detail').textContent = '音声を端末内で処理する準備をしています。';
+    $('process-detail').textContent = isPhone && !testTiny ? '音声を区間に分けています。' : '音声を端末内で処理する準備をしています。';
     render();
     try {
       const audio = await decodeAudio(item.file);
@@ -304,7 +306,7 @@ async function startTranscription() {
         } else if (data.type === 'progress') {
           $('process-detail').textContent = `音声を文字にしています（${Math.min(data.done + 1, data.total)} / ${data.total} 区間）`;
         } else if (data.type === 'transcribing') {
-          $('process-detail').textContent = '音声を文字にしています。処理時間は音声の長さと端末の性能によって変わります。このページを開いたままお待ちください。';
+          $('process-detail').textContent = isPhone && !testTiny ? '音声を文字にしています。サーバーとの通信のため、音声の長さと回線の速さによって時間が変わります。このページを開いたままお待ちください。' : '音声を文字にしています。処理時間は音声の長さと端末の性能によって変わります。このページを開いたままお待ちください。';
         }
       });
       if (currentJob !== job) return { status: 'cancelled' };
@@ -365,8 +367,13 @@ if (document.modelContext?.registerTool) {
 }
 render();
 // Ask the browser not to evict the ~1.6 GB cached model under storage pressure (it may still decline).
-navigator.storage?.persist?.().catch(() => {});
+if (!isPhone) navigator.storage?.persist?.().catch(() => {});
+// Phones tell the user their audio goes to the server; the PC keeps the text in index.html.
+if (isPhone && !testTiny) {
+  $('privacy-title').textContent = 'スマートフォンでは、音声をサーバーに送ります。';
+  $('privacy-text').textContent = 'スマートフォンでは、音声をCloudflareのサーバーに送って文字起こしします。このサイトは音声も結果も保存しません。';
+  $('model-note').textContent = 'Whisper Large v3 Turbo（パソコン版と同じ認識モデル）· スマートフォンではモデルのダウンロードはありません。無料枠は1日に音声約3時間半ぶんです。';
+}
 if (building.get()) { modelState = 'crashed'; renderModel(); }
 else if (testTiny) { modelState = 'tiny'; renderModel(); }
-else if (isPhone) { modelState = 'manual'; renderModel(); }
 else getWorker();

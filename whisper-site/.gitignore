@@ -10,3 +10,4 @@ node_modules/
 # phone model built by tools/build-mobile-model.py (not committed: ~700 MB)
 dist/models/
 .model-cache/
+__pycache__/

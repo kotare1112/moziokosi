@@ -17,7 +17,10 @@ export function modelFileUrls(model, origin) {
   return Object.entries(model.dtype).flatMap(([name, dtype]) => {
     const url = `${modelBase(model, origin)}onnx/${name}${suffix[dtype] ?? ''}.onnx`;
     return model.externalData?.[name] ? [url, url + '_data'] : [url];
-  });
+  }).concat(Array.from({ length: model.encoderPieces?.count ?? 0 }, (_, k) => {
+    const url = `${origin}/models/${model.encoderPieces.id}${k}/onnx/model.onnx`;
+    return [url, url + '_data'];
+  }).flat());
 }
 
 // Parses "bytes 0-9/1274342603" → 1274342603.
